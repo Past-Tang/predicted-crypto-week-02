@@ -1,0 +1,17 @@
+{
+  "name": "helios-spot-perp-carry",
+  "version": "1.0.0",
+  "description": "Helios Spot-Perp Carry: delta-neutral spot-vs-perp positive funding carry and funding-smart Kaufman-ER crypto engine for predicted.gg (MPPM gamma=10)",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "sandbox": "node main.ts",
+    "dry-run": "node src/bot.mjs --dry-run",
+    "start": "node src/bot.mjs",
+    "test": "node --test test/bot.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}
