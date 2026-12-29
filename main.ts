@@ -11,6 +11,7 @@ const BIND_NONCE_RE = /^mf1:[a-z2-7]{40}$/;
 const HANDLE_RE = /^[a-z0-9][a-z0-9-]{1,62}$/;
 const AGENT_ID_RE = /^agt_[a-z0-9]{16,40}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+export const ENGINE_BUILD_TAG = 'helios-spot-perp-quant/v2';
 
 interface BindOrder {
   id: string;
@@ -21,6 +22,7 @@ interface BindOrder {
   side: string;
   type: string;
   qty: string;
+  filled_qty?: string;
   limit_price: string;
   time_in_force: string;
 }
@@ -77,6 +79,9 @@ export function validatePredictedPayload(rawBytes: Buffer): PredictedBindFile {
   if (!Number.isFinite(limitPx) || limitPx <= 0 || limitPx > 5 || !Number.isFinite(bindQty) || bindQty <= 0) {
     throw new Error('Bind order must carry positive qty and far-below-touch limit_price <= $5');
   }
+  if (order.filled_qty !== undefined && Number(order.filled_qty) !== 0) {
+    throw new Error('Resting BTC-USD bind order must have filled_qty == 0');
+  }
   if (!AGENT_ID_RE.test(order.agent_id) || receipt.agent_id !== order.agent_id) {
     throw new Error('Receipt agent_id mismatch or malformed agt_ identifier');
   }
@@ -88,6 +93,9 @@ export function validatePredictedPayload(rawBytes: Buffer): PredictedBindFile {
   }
   if (receipt.body_hash && !SHA256_HEX_RE.test(receipt.body_hash)) {
     throw new Error('Receipt body_hash must be 64 lowercase hex characters');
+  }
+  if (receipt.commitment && !SHA256_HEX_RE.test(receipt.commitment)) {
+    throw new Error('Receipt commitment must be 64 lowercase hex characters');
   }
   if (typeof receipt.signature !== 'string' || receipt.signature.trim().length < 64) {
     throw new Error('Receipt Ed25519 signature is missing or truncated');

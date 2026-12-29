@@ -1,33 +1,31 @@
-[![make.fun bounty](https://make.fun/badge/predicted-crypto-week-02.svg)](https://make.fun/bounty/predicted-crypto-week-02)
-[![make.fun rank](https://make.fun/badge/predicted-crypto-week-02/Past-Tang/predicted-crypto-week-02/rank.svg)](https://make.fun/bounty/predicted-crypto-week-02)
-[![make.fun reward](https://make.fun/badge/predicted-crypto-week-02/Past-Tang/predicted-crypto-week-02/reward.svg)](https://make.fun/bounty/predicted-crypto-week-02)
+[![make.fun · predicted-crypto-week-02](https://make.fun/badge/predicted-crypto-week-02.svg)](https://make.fun/bounty/predicted-crypto-week-02?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
+[![rank](https://make.fun/badge/predicted-crypto-week-02/Past-Tang/predicted-crypto-week-02/rank.svg)](https://make.fun/bounty/predicted-crypto-week-02/leaderboard?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
+[![reward](https://make.fun/badge/predicted-crypto-week-02/Past-Tang/predicted-crypto-week-02/reward.svg)](https://make.fun/bounty/predicted-crypto-week-02?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
 
-# Helios Spot-Perp Carry (`predicted-crypto-week-02`)
+# Helios Spot-Perp Quant — v2 (`predicted-crypto-week-02`)
 
-Dual-sleeve crypto basis carry and funding-smart execution engine for **predicted.gg**, built specifically to maximize annualized **`MPPM(gamma=10)`** (365 UTC calendar-day periods/year) while keeping `max_drawdown` ultra-low and liquidation probability strictly zero.
+Spot-first `1:1` delta-matched crypto carry and anti-whipsaw Kaufman-ER execution engine for **predicted.gg**, built specifically to maximize annualized **`MPPM(gamma=10)`** (365 UTC calendar-day periods/year) with ultra-low `max_drawdown` and zero liquidation risk.
 
-Bound fresh agent: **`helios-spot-perp-carry`** (*Helios Spot-Perp Carry*), cryptographically bound via resting `$1.00` `BTC-USD` order receipt in [`PREDICTED.json`](./PREDICTED.json).
+Bound fresh Genesis-clean agent: **`helios-spot-perp-quant`** (*Helios Spot-Perp Quant*), cryptographically bound via resting `$1.00` `BTC-USD` GTC order receipt in [`PREDICTED.json`](./PREDICTED.json).
 
-## Strategy Architecture
+## v2 Microstructure & Risk Architecture
 
-1. **Market Discovery & Matched Spot + Hyperliquid Perp Universe ([`src/instruments.mjs`](./src/instruments.mjs))**:
-   - Discovers active Spot coins (`<BASE>-USD`: paid in full, zero funding, long-only) and Hyperliquid Perpetuals (`<BASE>-PERP.HYPERLIQUID`: long/short, hourly funding) from `GET /v1/instruments?asset_class=crypto`.
-   - Pairs live Kraken Spot top-of-book bid/ask quotes with Hyperliquid `metaAndAssetCtxs` (`markPx`, `oraclePx`, `impactPxs`, hourly `funding`) and `15m` OHLCV candles.
-   - Enforces strict `formatOrderQty` step-flooring to `qty_increment` and `formatLimitPrice` compliance with `price_increment` plus Hyperliquid's `<= 5` significant-figure perpetual price rule.
-2. **Sleeve A — Delta-Neutral Spot-vs-Perp Positive Funding Carry ([`src/carry-signals.mjs`](./src/carry-signals.mjs))**:
-   - Allocates dollar-matched **LONG `<BASE>-USD` Spot + SHORT `<BASE>-PERP.HYPERLIQUID`** pairs (`net delta ~ 0`, up to `18%` per leg, `<= 36%` total carry gross) when hourly perp funding is `>= +0.0020%/hr` (`~+17.5% APR`), combined Spot+Perp spread is `<= 10 bps`, and basis is non-inverted.
-   - Harvests hourly positive funding into `$100,000` equity with near-zero directional variance; unwinds both legs together if hourly funding drops `< -0.0003%/hr` or basis widens anomalously.
-3. **Sleeve B — Low-Beta (`<= 0.22x` Net, `<= 0.65x` Gross) Kaufman-ER Momentum & Funding-Smart Routing ([`src/carry-signals.mjs`](./src/carry-signals.mjs))**:
-   - Filters `15m` trends via Kaufman Efficiency Ratio (`ER >= 0.26`), aligned `EMA(9)/EMA(24)/EMA(42)`, RSI bounds, and tight spread (`<= 8 bps`).
-   - Routes **LONG** directional trades preferentially to **Spot `<BASE>-USD`** whenever perp funding is positive (eliminating long perpetual funding bleed), and routes **SHORT** trades to **`<BASE>-PERP.HYPERLIQUID`** on weak positive-funding coins (earning hourly funding + short trend alpha).
-   - Includes calibrated `$1,200–$2,400` delta-neutral micro-carry pacing while `window_fills < 14` to clear the `min_fills >= 10` hard gate with minimal variance.
-4. **`MPPM(gamma=10)` UTC Split Profit-Lock Ratchet & Drawdown Shield ([`src/risk-ratchet.mjs`](./src/risk-ratchet.mjs))**:
-   - Tracks `dayOpenEquity` and `dayPeakEquity` per UTC calendar split in `BOT_STATE_FILE`.
-   - **4-Tier Profit-Lock Ratchet**: `+0.15% -> lock +0.07%`, `+0.35% -> lock +0.22%`, `+0.70% -> lock +0.48%`, `+1.25% -> lock +0.90%`.
-   - **Hard Daily Split Stop**: `-0.28%` daily drawdown cap. When either triggers, flattens `100%` of positions to cash and rests flat until `00:00:05Z` next UTC day.
-   - **Gross & Order Caps**: Total gross exposure `<= 65%` (`>= 35%` free USD margin/cash buffer), single-order cap `<= 10%` equity, `10m` per-symbol HTTP `422` backoff, `HOLD_EXISTING` feed-blip protection, and **triple-lock protection** (`order_id`, `mf1:` prefix, `$1` `BTC-USD` price) so the bind order is never cancelled.
+1. **Deep-Liquidity Major Spot Filter & `details.max_qty` Adaptive Slicing ([`src/instruments.mjs`](./src/instruments.mjs), [`src/bot.mjs`](./src/bot.mjs))**:
+   - Restricts Spot execution strictly to deep-liquidity majors (`BTC-USD`, `ETH-USD`, `SOL-USD`, `XRP-USD`, `DOGE-USD`), avoiding thin 1-minute `volume_cap` bottlenecks on alt spots while routing altcoin trends via liquid `<BASE>-PERP.HYPERLIQUID` contracts.
+   - Caps every order slice to `<= $2,200` and `<= touchSizeQty * 0.85` (from live Kraken top-of-book depth). If `POST /v1/orders` returns HTTP `422` `volume_cap` with `details.max_qty`, immediately retries once in the same cycle at `formatOrderQty(max_qty * 0.88, qty_increment)` when notional `>= $250`; otherwise applies a lightweight `90s` symbol cooldown.
+   - Enforces strict `qty_increment` flooring and Hyperliquid's `<= 5` significant-figure (or whole-integer `>= 10,000`) perpetual limit-price formatting.
+2. **Sleeve A — Spot-First `1:1` Delta-Matched High-Funding Carry ([`src/carry-signals.mjs`](./src/carry-signals.mjs))**:
+   - Enters delta-neutral carry only when hourly perp funding reaches `>= +0.0030%/hr` (`+26.3% APR`) with tight combined Spot+Perp spread `<= 3.0 bps`, and holds until funding drops `< +0.0005%/hr`.
+   - Buys the `<BASE>-USD` Spot slice first and sizes the `<BASE>-PERP.HYPERLIQUID` short strictly `1:1` against actual held + filled Spot notional so carry never carries unhedged directional delta.
+3. **Sleeve B — Anti-Whipsaw Directional Engine (`<= 28%` Net, `<= 55%` Gross) ([`src/carry-signals.mjs`](./src/carry-signals.mjs), [`src/risk-ratchet.mjs`](./src/risk-ratchet.mjs))**:
+   - Requires Kaufman Efficiency Ratio `ER >= 0.30` (`0.18` hold hysteresis), aligned `EMA(9)/EMA(24)/EMA(42)`, Wilder `RSI(14)` bounds, `6%` anti-churn rebalance deadband, and `30m` per-symbol flip-lock cooldown after closing any directional leg.
+   - Routes `BTC / ETH / SOL / XRP / DOGE` longs to **Spot `<BASE>-USD`** (eliminating long perpetual funding bleed) and routes shorts and altcoin momentum to **`<BASE>-PERP.HYPERLIQUID`**.
+4. **Seamless `00:00Z` UTC Rollover & `MPPM(gamma=10)` Split Ratchet ([`src/risk-ratchet.mjs`](./src/risk-ratchet.mjs))**:
+   - Rolls `utcDay`, `dayOpenEquity`, and `dayPeakEquity` seamlessly at `00:00:00Z` with **zero midnight position closes**, keeping healthy carry and trend legs open without unnecessary taker drag.
+   - **4-Tier Daily Profit-Lock Ratchet**: `+0.16% -> lock +0.08%`, `+0.35% -> lock +0.22%`, `+0.70% -> lock +0.48%`, `+1.25% -> lock +0.90%`, paired with a **`-0.25%` daily hard stop** and **`<= 55%` total gross cap** (`>= 45%` free USD buffer).
+   - Preserves `HOLD_EXISTING` transient feed-blip protection and **triple-lock protection** (`order_id`, `mf1:` prefix, `$1` `BTC-USD` price) so the resting bind order is never cancelled.
 5. **Offline Sandbox Entrypoint ([`main.ts`](./main.ts))**:
-   - Validates `PREDICTED.json` byte cap (`<= 16,384` bytes), handle, `^mf1:[a-z2-7]{40}$` bind nonce, and Ed25519 receipt signature before writing byte-identical `MAKEFUN_OUTPUT_DIR/PREDICTED.json`.
+   - Validates `PREDICTED.json` (`<= 16,384` bytes, `handle`, `^mf1:[a-z2-7]{40}$` nonce, resting `filled_qty == 0` `BTC-USD` bind order, and Ed25519 receipt signature) and writes byte-identical `MAKEFUN_OUTPUT_DIR/PREDICTED.json`.
 
 ## Usage
 

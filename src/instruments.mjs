@@ -9,6 +9,9 @@ export const KRAKEN_PAIRS_URL = 'https://api.kraken.com/0/public/AssetPairs?asse
 const SPOT_SYMBOL_RE = /^([A-Z0-9]+)-USD$/;
 const PERP_SYMBOL_RE = /^([A-Z0-9]+)-PERP\.HYPERLIQUID$/;
 const STABLE_OR_SYNTHETIC_SKIP = new Set(['EURC', 'USDT', 'USDC']);
+// Restrict active Spot trading strictly to deep-liquidity majors to avoid 1m volume_cap bottlenecks;
+// altcoin trends route via liquid <BASE>-PERP.HYPERLIQUID perpetuals instead.
+export const LIQUID_SPOT_BASES = new Set(['BTC', 'ETH', 'SOL', 'XRP', 'DOGE']);
 
 let cachedKrakenUsdPairs = null;
 let cachedKrakenPairsAt = 0;
@@ -32,6 +35,11 @@ export function inferDecimals(incrementText) {
   return clean.slice(dotIdx + 1).replace(/0+$/, '').length;
 }
 
+export function isLiquidSpotSymbol(symbol) {
+  const base = parseSpotBase(symbol);
+  return base !== null && LIQUID_SPOT_BASES.has(base);
+}
+
 export function normalizeCryptoInstrument(raw, allowCloseOnly = false) {
   if (!raw || typeof raw !== 'object') return null;
   if (raw.asset_class !== 'crypto') return null;
@@ -43,6 +51,7 @@ export function normalizeCryptoInstrument(raw, allowCloseOnly = false) {
 
   const base = isSpot ? parseSpotBase(raw.symbol) : parsePerpBase(raw.symbol);
   if (!base || STABLE_OR_SYNTHETIC_SKIP.has(base)) return null;
+  if (isSpot && !allowCloseOnly && !LIQUID_SPOT_BASES.has(base)) return null;
 
   const qtyIncrement = Number(raw.qty_increment ?? 0);
   const minQty = Number(raw.min_qty ?? 0);
@@ -76,9 +85,17 @@ export async function requestJson(url, options = {}, timeoutMs = 15_000) {
   });
   const body = await res.text();
   if (!res.ok) {
-    const err = new Error(`HTTP ${res.status} ${new URL(url).pathname}: ${body.slice(0, 240)}`);
+    let parsedErr = null;
+    try {
+      parsedErr = body ? JSON.parse(body) : null;
+    } catch {
+      parsedErr = null;
+    }
+    const err = new Error(`HTTP ${res.status} ${new URL(url).pathname}: ${body.slice(0, 280)}`);
     err.status = res.status;
     err.body = body;
+    err.code = parsedErr?.code ?? null;
+    err.details = parsedErr?.details ?? null;
     throw err;
   }
   return body ? JSON.parse(body) : {};
@@ -227,10 +244,20 @@ export async function fetchKrakenSpotQuotes(bases) {
     if (!ticker) continue;
     const ask = Number(ticker.a?.[0]);
     const bid = Number(ticker.b?.[0]);
+    const askSize = Number(ticker.a?.[2] ?? ticker.a?.[1] ?? 0);
+    const bidSize = Number(ticker.b?.[2] ?? ticker.b?.[1] ?? 0);
     if (bid > 0 && ask >= bid) {
       const mid = (ask + bid) / 2;
       const spreadBps = ((ask - bid) / mid) * 10_000;
-      quotes.set(base, { bid, ask, mid, spreadBps, source: 'kraken' });
+      quotes.set(base, {
+        bid,
+        ask,
+        mid,
+        bidSize: Number.isFinite(bidSize) && bidSize > 0 ? bidSize : 0,
+        askSize: Number.isFinite(askSize) && askSize > 0 ? askSize : 0,
+        spreadBps,
+        source: 'kraken',
+      });
     }
   }
   return quotes;

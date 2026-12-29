@@ -5,13 +5,12 @@ import test from 'node:test';
 
 import { validatePredictedPayload } from '../main.ts';
 import {
+  LIQUID_SPOT_BASES,
   formatLimitPrice,
   formatOrderQty,
   normalizeCryptoInstrument,
 } from '../src/instruments.mjs';
 import {
-  PACE_SLICE_MAX_USD,
-  PACE_SLICE_MIN_USD,
   buildDualSleeveTargets,
   computeKaufmanER,
   evaluateCarryOpportunity,
@@ -22,11 +21,17 @@ import {
   detectDirectionalLegStops,
   enforceExposureCaps,
   isProtectedBindOrder,
+  isSymbolFlipLocked,
   isSymbolIn422Backoff,
   recordSymbol422Backoff,
+  recordSymbolFlipLock,
   updateUtcSplitRatchet,
 } from '../src/risk-ratchet.mjs';
-import { planRebalanceOrders } from '../src/bot.mjs';
+import {
+  capSliceQtyByTouchAndDollarLimit,
+  planRebalanceOrders,
+  submitOrderWithAdaptiveVolumeCap,
+} from '../src/bot.mjs';
 
 function makeAsset(base, overrides = {}) {
   const spotInst = normalizeCryptoInstrument({
@@ -53,178 +58,333 @@ function makeAsset(base, overrides = {}) {
     price_increment: '0.01',
   });
   const candles = Array.from({ length: 44 }, (_, idx) => {
-    const pull = idx % 4 === 0 ? -0.32 : 0.30;
-    const px = 100 + idx * 0.20 + pull;
+    const pull = idx % 3 === 0 ? -0.26 : 0.28;
+    const px = 100 + idx * 0.23 + pull;
     return { t: idx * 900_000, o: px - 0.1, h: px + 0.2, l: px - 0.2, c: px, v: 1000 };
   });
   return {
     base,
     spotInst,
     perpInst,
-    spotQuote: { bid: 117.98, ask: 118.02, mid: 118.00, spreadBps: 3.39 },
+    spotQuote: spotInst
+      ? { bid: 117.99, ask: 118.01, mid: 118.00, bidSize: 80, askSize: 80, spreadBps: 1.69 }
+      : null,
     perpCtx: {
       base,
-      markPx: 118.08,
-      oraclePx: 118.02,
-      midPx: 118.08,
-      bid: 118.06,
-      ask: 118.10,
-      spreadBps: 3.39,
-      fundingHr: 0.000028, // +0.0028%/hr (> +0.0020%/hr entry)
-      dayNtlVlm: 50_000_000,
+      markPx: 118.06,
+      oraclePx: 118.01,
+      midPx: 118.06,
+      bid: 118.055,
+      ask: 118.065,
+      spreadBps: 0.85,
+      fundingHr: 0.000035, // +0.0035%/hr (>= +0.0030%/hr entry, combined spread 2.54 <= 3.0 bps)
+      dayNtlVlm: 85_000_000,
     },
     candles,
     ...overrides,
   };
 }
 
-test('Sleeve A: pairs LONG Spot + SHORT Perp when funding >= +0.0020%/hr and unwinds below -0.0003%/hr', () => {
+test('Liquid Spot filter excludes thin alt spots (AAVE/ZEC/NEAR) while keeping Major Spots and Alt Perps', () => {
+  for (const major of ['BTC', 'ETH', 'SOL', 'XRP', 'DOGE']) {
+    assert.equal(LIQUID_SPOT_BASES.has(major), true);
+    const inst = normalizeCryptoInstrument({
+      symbol: `${major}-USD`,
+      asset_class: 'crypto',
+      instrument_type: 'spot',
+      status: 'active',
+      tradable: true,
+      qty_increment: '0.0001',
+      min_qty: '0.001',
+      price_increment: '0.01',
+    });
+    assert.ok(inst);
+  }
+  for (const thinAlt of ['AAVE', 'ZEC', 'NEAR', 'HYPE']) {
+    const thinSpot = normalizeCryptoInstrument({
+      symbol: `${thinAlt}-USD`,
+      asset_class: 'crypto',
+      instrument_type: 'spot',
+      status: 'active',
+      tradable: true,
+      qty_increment: '0.0001',
+      min_qty: '0.01',
+      price_increment: '0.01',
+    });
+    assert.equal(thinSpot, null, `${thinAlt}-USD must be excluded from active Spot trading`);
+    const altPerp = normalizeCryptoInstrument({
+      symbol: `${thinAlt}-PERP.HYPERLIQUID`,
+      asset_class: 'crypto',
+      instrument_type: 'perp',
+      status: 'active',
+      tradable: true,
+      shortable: true,
+      qty_increment: '0.01',
+      min_qty: '0.01',
+      price_increment: '0.01',
+    });
+    assert.ok(altPerp, `${thinAlt}-PERP.HYPERLIQUID must remain active`);
+  }
+});
+
+test('Sleeve A v2: Spot-First 1:1 Delta-Matched Carry requires funding >= +0.0030%/hr & spread <= 3.0 bps', () => {
   const sol = makeAsset('SOL');
+  // Baseline 0.00125%/hr must NOT trigger carry entry
+  const lowFundingSol = makeAsset('SOL', {
+    perpCtx: { ...sol.perpCtx, fundingHr: 0.0000125 },
+  });
+  assert.equal(evaluateCarryOpportunity(lowFundingSol, false).eligible, false);
+
+  // High funding (+0.0035%/hr) + 2.54 bps combined spread enters carry
   const entry = evaluateCarryOpportunity(sol, false);
   assert.equal(entry.eligible, true);
   assert.equal(entry.action, 'ENTER_CARRY');
 
-  const dual = buildDualSleeveTargets({
+  // With 0 Spot held yet, Perp targetNotional is 0 (never runs ahead of Spot!); once $2,200 Spot held, Perp targets -$2,200 1:1
+  const dualBeforeFill = buildDualSleeveTargets({
     assets: [sol],
     positionsBySymbol: new Map(),
     equity: 100_000,
-    windowFills: 20,
   });
-  const spotTarget = dual.targets.get('SOL-USD');
-  const perpTarget = dual.targets.get('SOL-PERP.HYPERLIQUID');
-  assert.ok(spotTarget && perpTarget);
-  assert.equal(spotTarget.targetNotional, 18_000);
-  assert.equal(perpTarget.targetNotional, -18_000);
-  assert.equal(spotTarget.targetNotional + perpTarget.targetNotional, 0);
+  assert.equal(dualBeforeFill.targets.get('SOL-USD').targetNotional, 14_000);
+  assert.equal(dualBeforeFill.targets.get('SOL-PERP.HYPERLIQUID').targetNotional, 0);
 
-  // Hysteresis hold at +0.0001%/hr (below entry, above -0.0003%/hr unwind)
-  const mildSol = makeAsset('SOL', {
-    perpCtx: { ...sol.perpCtx, fundingHr: 0.000001 },
+  const heldAfterSlice1 = new Map([
+    ['SOL-USD', { symbol: 'SOL-USD', qty: 18.64, qtyText: '18.64', markPrice: 118, notional: 2_200 }],
+    ['SOL-PERP.HYPERLIQUID', { symbol: 'SOL-PERP.HYPERLIQUID', qty: -10, qtyText: '-10', markPrice: 118, notional: -1_180 }],
+  ]);
+  const dualAfterSlice1 = buildDualSleeveTargets({
+    assets: [sol],
+    positionsBySymbol: heldAfterSlice1,
+    equity: 100_000,
   });
-  const holdEv = evaluateCarryOpportunity(mildSol, true);
-  assert.equal(holdEv.eligible, true);
-  assert.equal(holdEv.action, 'HOLD_CARRY');
+  assert.equal(dualAfterSlice1.targets.get('SOL-PERP.HYPERLIQUID').targetNotional, -2_200);
 
-  // Unwind when funding drops below -0.0003%/hr
-  const negSol = makeAsset('SOL', {
-    perpCtx: { ...sol.perpCtx, fundingHr: -0.000005 },
-  });
-  const unwindEv = evaluateCarryOpportunity(negSol, true);
-  assert.equal(unwindEv.eligible, false);
-  assert.equal(unwindEv.action, 'UNWIND');
+  // Hold while funding >= +0.0005%/hr; unwind when funding < +0.0005%/hr
+  assert.equal(
+    evaluateCarryOpportunity(makeAsset('SOL', { perpCtx: { ...sol.perpCtx, fundingHr: 0.000008 } }), true).action,
+    'HOLD_CARRY',
+  );
+  assert.equal(
+    evaluateCarryOpportunity(makeAsset('SOL', { perpCtx: { ...sol.perpCtx, fundingHr: 0.000003 } }), true).action,
+    'UNWIND',
+  );
 });
 
-test('Sleeve B: routes LONG momentum to Spot (zero funding bleed) and SHORT momentum to positive-funding Perp', () => {
-  const bullish = makeAsset('ETH', {
+test('Sleeve B v2: ER >= 0.30 routes Major Longs to Spot, Alt Longs & Shorts to Perps, plus 30m Flip-Lock & 6% Deadband', () => {
+  const bullishEth = makeAsset('ETH', {
     perpCtx: {
       base: 'ETH',
-      markPx: 1600,
-      oraclePx: 1600,
-      midPx: 1600,
-      bid: 1599.8,
-      ask: 1600.2,
-      spreadBps: 2.5,
-      fundingHr: 0.000012, // positive funding, below 0.0020%/hr carry entry -> directional Spot long!
-      dayNtlVlm: 90_000_000,
+      markPx: 1580,
+      oraclePx: 1580,
+      midPx: 1580,
+      bid: 1579.9,
+      ask: 1580.1,
+      spreadBps: 1.26,
+      fundingHr: 0.0000125,
+      dayNtlVlm: 120_000_000,
     },
-    spotQuote: { bid: 1599.7, ask: 1600.1, mid: 1599.9, spreadBps: 2.5 },
+    spotQuote: { bid: 1579.8, ask: 1580.0, mid: 1579.9, bidSize: 15, askSize: 15, spreadBps: 1.27 },
   });
-  const longSig = evaluateDirectionalSignal(bullish, 0);
-  assert.equal(longSig.action, 'LONG');
-  assert.equal(longSig.targetInstrument.symbol, 'ETH-USD');
-  assert.ok(longSig.er >= 0.26);
+  const ethSig = evaluateDirectionalSignal(bullishEth, 0);
+  assert.equal(ethSig.action, 'LONG');
+  assert.equal(ethSig.targetInstrument.symbol, 'ETH-USD');
+  assert.ok(ethSig.er >= 0.30);
 
-  // Downward trending candles with healthy pullback RSI (>= 22) and positive funding -> SHORT on Perp
-  const downCandles = Array.from({ length: 44 }, (_, idx) => {
-    const zig = idx % 3 === 0 ? 0.32 : -0.26;
-    const basePx = 100 - idx * 0.19 + zig;
-    return { t: idx * 900_000, o: basePx + 0.05, h: basePx + 0.2, l: basePx - 0.2, c: basePx, v: 900 };
-  });
-  assert.ok(computeKaufmanER(downCandles.map((c) => c.c), 16) >= 0.26);
-
-  const bearish = makeAsset('NEAR', {
-    candles: downCandles,
+  // Altcoin NEAR (no active Spot) routes LONG momentum to NEAR-PERP.HYPERLIQUID
+  const bullishNear = makeAsset('NEAR', {
     perpCtx: {
       base: 'NEAR',
-      markPx: 90,
-      oraclePx: 90,
-      midPx: 90,
-      bid: 89.98,
-      ask: 90.02,
-      spreadBps: 4.4,
-      fundingHr: 0.000010, // positive funding -> short perp earns funding + short alpha
-      dayNtlVlm: 15_000_000,
+      markPx: 2.25,
+      oraclePx: 2.25,
+      midPx: 2.25,
+      bid: 2.2495,
+      ask: 2.2505,
+      spreadBps: 4.44,
+      fundingHr: 0.000010,
+      dayNtlVlm: 25_000_000,
     },
   });
-  const shortSig = evaluateDirectionalSignal(bearish, 0);
+  assert.equal(bullishNear.spotInst, null);
+  const nearLongSig = evaluateDirectionalSignal(bullishNear, 0);
+  assert.equal(nearLongSig.action, 'LONG');
+  assert.equal(nearLongSig.targetInstrument.symbol, 'NEAR-PERP.HYPERLIQUID');
+
+  // Bearish candles route SHORT to Perp
+  const downCandles = Array.from({ length: 44 }, (_, idx) => {
+    const zig = idx % 3 === 0 ? 0.26 : -0.28;
+    const basePx = 100 - idx * 0.23 + zig;
+    return { t: idx * 900_000, o: basePx + 0.05, h: basePx + 0.2, l: basePx - 0.2, c: basePx, v: 900 };
+  });
+  assert.ok(computeKaufmanER(downCandles.map((c) => c.c), 16) >= 0.30);
+  const bearishZec = makeAsset('ZEC', {
+    candles: downCandles,
+    perpCtx: {
+      base: 'ZEC',
+      markPx: 800,
+      oraclePx: 800,
+      midPx: 800,
+      bid: 799.8,
+      ask: 800.2,
+      spreadBps: 5.0,
+      fundingHr: 0.0000125,
+      dayNtlVlm: 30_000_000,
+    },
+  });
+  const shortSig = evaluateDirectionalSignal(bearishZec, 0);
   assert.equal(shortSig.action, 'SHORT');
-  assert.equal(shortSig.targetInstrument.symbol, 'NEAR-PERP.HYPERLIQUID');
+  assert.equal(shortSig.targetInstrument.symbol, 'ZEC-PERP.HYPERLIQUID');
+
+  // Verify 6% rebalance deadband & 30m flip-lock cooldown prevent churn
+  const state = createInitialBotState(100_000, 10_000_000);
+  const dual = buildDualSleeveTargets({
+    assets: [bullishEth],
+    positionsBySymbol: new Map([
+      // Already held $9,000 ETH-USD vs $13,000 target -> $4,000 gap < $6,000 (6% deadband) -> 0 churn orders!
+      ['ETH-USD', { symbol: 'ETH-USD', qty: 5.7, qtyText: '5.7', markPrice: 1580, notional: 9_006 }],
+    ]),
+    equity: 100_000,
+  });
+  const universe = new Map([['ETH-USD', bullishEth.spotInst]]);
+  const planSteady = planRebalanceOrders({
+    cappedTargets: enforceExposureCaps(dual.targets, dual.holdExistingSymbols, new Map(), 100_000),
+    holdExistingSymbols: new Set(),
+    positionsBySymbol: new Map([
+      ['ETH-USD', { symbol: 'ETH-USD', qty: 5.7, qtyText: '5.7', markPrice: 1580, notional: 9_006 }],
+    ]),
+    universeBySymbol: universe,
+    equity: 100_000,
+    state,
+    nowMs: 10_000_000,
+  });
+  assert.equal(planSteady.openOrders.length, 0);
+  assert.equal(planSteady.closeOrders.length, 0);
+
+  // 30m flip-lock blocks fresh entry until 30m expires
+  recordSymbolFlipLock(state, 'ETH-USD', 10_000_000);
+  assert.equal(isSymbolFlipLocked(state, 'ETH-USD', 10_000_000 + 20 * 60_000), true);
+  assert.equal(isSymbolFlipLocked(state, 'ETH-USD', 10_000_000 + 31 * 60_000), false);
 });
 
-test('4-Tier UTC Split Profit-Lock Ratchet, -0.28% Hard Daily Stop, and 00:00:05Z Boundary Grace', () => {
-  const day1Start = Date.parse('2026-12-29T01:00:00Z');
-  const state = createInitialBotState(100_000, day1Start);
+test('Seamless 00:00Z UTC Rollover (zero midnight flatten), 4-Tier Ratchet (+0.16%->+0.08%), and -0.25% Hard Stop', () => {
+  const day1 = Date.parse('2026-12-28T23:50:00Z');
+  const state = createInitialBotState(100_000, day1);
 
-  // Peak +0.36% arms Tier 2 (+0.35% -> lock +0.22%)
-  let r = updateUtcSplitRatchet(state, 100_360, day1Start + 60_000);
+  // Healthy +0.10% open positions crossing 00:00:01Z MUST NOT flatten at midnight!
+  const midnight01s = Date.parse('2026-12-29T00:00:01Z');
+  let r = updateUtcSplitRatchet(state, 100_100, midnight01s);
+  assert.equal(r.shouldFlattenAndRest, false, 'Healthy open positions must never flatten on 00:00Z rollover');
+  assert.equal(state.utcDay, '2026-12-29');
+  assert.equal(state.dayOpenEquity, 100_100);
+
+  // Tier 1 ratchet (+0.16% -> lock +0.08%)
+  const peakTier1 = 100_100 * 1.00165;
+  r = updateUtcSplitRatchet(state, peakTier1, midnight01s + 60_000);
   assert.equal(r.shouldFlattenAndRest, false);
-  assert.equal(r.ratchetFloorReturn, 0.0022);
+  assert.equal(r.ratchetFloorReturn, 0.0008);
 
-  // Pullback to +0.21% triggers profit-lock flatten!
-  r = updateUtcSplitRatchet(state, 100_210, day1Start + 120_000);
-  assert.equal(r.shouldFlattenAndRest, true);
-  assert.match(r.reason, /profit_ratchet_lock/);
-
-  // At 00:00:02Z next UTC day, stays flat until 00:00:05Z
-  const nextDay02s = Date.parse('2026-12-30T00:00:02Z');
-  r = updateUtcSplitRatchet(state, 100_210, nextDay02s);
+  // Pullback to +0.075% triggers profit-lock flatten
+  r = updateUtcSplitRatchet(state, 100_100 * 1.00075, midnight01s + 120_000);
   assert.equal(r.shouldFlattenAndRest, true);
 
-  // At 00:00:06Z next UTC day, unlocks cleanly with new dayOpenEquity = 100,210
-  const nextDay06s = Date.parse('2026-12-30T00:00:06Z');
-  r = updateUtcSplitRatchet(state, 100_210, nextDay06s);
+  // Next day 00:00:00Z rolls seamlessly and unlocks
+  const day3Midnight = Date.parse('2026-12-30T00:00:00Z');
+  r = updateUtcSplitRatchet(state, 100_175, day3Midnight);
   assert.equal(r.shouldFlattenAndRest, false);
-  assert.equal(state.dayOpenEquity, 100_210);
+  assert.equal(state.dayOpenEquity, 100_175);
 
-  // Hard daily stop at -0.28%
-  const stopEquity = 100_210 * (1 - 0.00285);
-  r = updateUtcSplitRatchet(state, stopEquity, nextDay06s + 300_000);
+  // -0.25% hard daily stop triggers flatten
+  r = updateUtcSplitRatchet(state, 100_175 * (1 - 0.00255), day3Midnight + 180_000);
   assert.equal(r.shouldFlattenAndRest, true);
   assert.match(r.reason, /hard_daily_stop/);
 });
 
-test('qty_increment step-flooring, Hyperliquid <= 5 sig-fig limit prices, and 10m HTTP 422 backoff', () => {
-  const dogePerp = normalizeCryptoInstrument({
-    symbol: 'DOGE-PERP.HYPERLIQUID',
+test('<= $2,200 & touchSize*0.85 slicing, HTTP 422 volume_cap details.max_qty*0.88 retry, and 90s cooldown', async () => {
+  const ethSpot = normalizeCryptoInstrument({
+    symbol: 'ETH-USD',
     asset_class: 'crypto',
-    instrument_type: 'perp',
+    instrument_type: 'spot',
     status: 'active',
     tradable: true,
-    close_only: false,
-    shortable: true,
-    qty_increment: '1',
-    min_qty: '1',
-    price_increment: '0.000001',
+    qty_increment: '0.0001',
+    min_qty: '0.002',
+    price_increment: '0.01',
   });
-  assert.equal(formatOrderQty(142.89, dogePerp), '142');
-  assert.equal(formatOrderQty(0.7, dogePerp), null);
-  assert.equal(formatOrderQty(10, dogePerp, { isFullClose: true, heldQtyText: '-142' }), '142');
 
-  const solPerp = normalizeCryptoInstrument({
-    symbol: 'SOL-PERP.HYPERLIQUID',
-    asset_class: 'crypto',
-    instrument_type: 'perp',
-    status: 'active',
-    tradable: true,
-    close_only: false,
-    shortable: true,
-    qty_increment: '0.01',
-    min_qty: '0.01',
-    price_increment: '0.0001',
+  // Touch size = 1.0 ETH ($1,570) -> touchSize * 0.85 = 0.85 ETH ($1,334.50 <= $2,200)
+  const cappedByTouch = capSliceQtyByTouchAndDollarLimit(8_000, {
+    instrument: ethSpot,
+    refPrice: 1570,
+    askSize: 1.0,
+  }, 'buy');
+  assert.equal(cappedByTouch, '0.85');
+
+  // HTTP 422 volume_cap with details.max_qty = "0.50" ($785 * 0.88 = $690.80 >= $250) retries immediately in same cycle!
+  const st = createInitialBotState(100_000, 2_000_000);
+  const attempts = [];
+  const retryResult = await submitOrderWithAdaptiveVolumeCap({
+    planned: {
+      kind: 'open',
+      symbol: 'ETH-USD',
+      instrument: ethSpot,
+      side: 'buy',
+      type: 'limit',
+      qty: '1.4',
+      limitPrice: '1572',
+      refPrice: 1570,
+    },
+    state: st,
+    commit8: 'deadbeef',
+    postOrderFn: async (payload) => {
+      attempts.push(payload);
+      if (attempts.length === 1) {
+        const err = new Error('HTTP 422 volume_cap');
+        err.status = 422;
+        err.details = { reason: 'volume_cap', max_qty: '0.50' };
+        throw err;
+      }
+      return { order: { id: 'ord_retry_ok', qty: payload.qty, status: 'accepted' }, receipt: { order_id: 'ord_retry_ok' } };
+    },
+    nowMs: 2_000_000,
   });
-  const formattedPx = formatLimitPrice(59.52184, solPerp, 'buy');
-  const sigDigits = formattedPx.replace('.', '').replace(/^0+/, '').length;
-  assert.ok(sigDigits <= 5, `Expected <= 5 sig figs, got ${formattedPx}`);
+  assert.equal(retryResult.ok, true);
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[1].qty, '0.44'); // 0.50 * 0.88 = 0.44 ETH
+  assert.equal(isSymbolIn422Backoff(st, 'ETH-USD', 2_000_000 + 1000), false);
+
+  // When details.max_qty * 0.88 notional < $250 (e.g. 0.05 ETH = $69), skips retry and sets ONLY 90s cooldown!
+  const failResult = await submitOrderWithAdaptiveVolumeCap({
+    planned: {
+      kind: 'open',
+      symbol: 'ETH-USD',
+      instrument: ethSpot,
+      side: 'buy',
+      type: 'limit',
+      qty: '1.4',
+      limitPrice: '1572',
+      refPrice: 1570,
+    },
+    state: st,
+    commit8: 'deadbeef',
+    postOrderFn: async () => {
+      const err = new Error('HTTP 422 volume_cap');
+      err.status = 422;
+      err.details = { reason: 'volume_cap', max_qty: '0.05' };
+      throw err;
+    },
+    nowMs: 3_000_000,
+  });
+  assert.equal(failResult.ok, false);
+  assert.equal(isSymbolIn422Backoff(st, 'ETH-USD', 3_000_000 + 60_000), true);
+  assert.equal(isSymbolIn422Backoff(st, 'ETH-USD', 3_000_000 + 95_000), false, 'Cooldown must expire after 90s, never 10m');
+});
+
+test('PREDICTED.json v2 schema, Hyperliquid <= 5 sig-fig / integer perp prices, HOLD_EXISTING, and Triple-Lock Bind', () => {
+  const predictedBytes = readFileSync(resolve('PREDICTED.json'));
+  const parsed = validatePredictedPayload(predictedBytes);
+  assert.equal(parsed.handle, 'helios-spot-perp-quant');
+  assert.equal(parsed.order.symbol, 'BTC-USD');
+  assert.match(parsed.order.client_order_id, /^mf1:[a-z2-7]{40}$/);
 
   const btcPerp = normalizeCryptoInstrument({
     symbol: 'BTC-PERP.HYPERLIQUID',
@@ -232,105 +392,41 @@ test('qty_increment step-flooring, Hyperliquid <= 5 sig-fig limit prices, and 10
     instrument_type: 'perp',
     status: 'active',
     tradable: true,
-    close_only: false,
     shortable: true,
     qty_increment: '0.00001',
     min_qty: '0.00001',
     price_increment: '0.1',
   });
-  const btcPx = formatLimitPrice(48675.53, btcPerp, 'buy');
-  assert.equal(btcPx, '48676', 'Perp prices >= 10,000 must format as whole integers for Hyperliquid');
+  assert.equal(formatLimitPrice(48675.53, btcPerp, 'buy'), '48676');
 
-  const st = createInitialBotState(100_000, 1_000_000);
-  recordSymbol422Backoff(st, 'SOL-PERP.HYPERLIQUID', 1_000_000);
-  assert.equal(isSymbolIn422Backoff(st, 'SOL-PERP.HYPERLIQUID', 1_000_000 + 5 * 60_000), true);
-  assert.equal(isSymbolIn422Backoff(st, 'SOL-PERP.HYPERLIQUID', 1_000_000 + 11 * 60_000), false);
-});
-
-test('Feed-blip HOLD_EXISTING never panic-closes open positions, and mf1: bind order triple-lock holds', () => {
-  const sol = makeAsset('SOL', { spotQuote: null }); // simulated transient HTTP 5xx on spot quote
+  // HOLD_EXISTING on transient quote blip
+  const blipSol = makeAsset('SOL', { spotQuote: null });
   const positions = new Map([
-    ['SOL-USD', { symbol: 'SOL-USD', qty: 100, qtyText: '100', markPrice: 60, notional: 6000 }],
-    ['SOL-PERP.HYPERLIQUID', { symbol: 'SOL-PERP.HYPERLIQUID', qty: -100, qtyText: '-100', markPrice: 60, notional: -6000 }],
+    ['SOL-USD', { symbol: 'SOL-USD', qty: 20, qtyText: '20', avgCost: 60, markPrice: 60, notional: 1200 }],
+    ['SOL-PERP.HYPERLIQUID', { symbol: 'SOL-PERP.HYPERLIQUID', qty: -20, qtyText: '-20', avgCost: 60, markPrice: 60, notional: -1200 }],
   ]);
-
-  const dual = buildDualSleeveTargets({
-    assets: [sol],
-    positionsBySymbol: positions,
-    equity: 100_000,
-    windowFills: 15,
-  });
+  const dual = buildDualSleeveTargets({ assets: [blipSol], positionsBySymbol: positions, equity: 100_000 });
   assert.equal(dual.holdExistingSymbols.has('SOL-USD'), true);
   assert.equal(dual.holdExistingSymbols.has('SOL-PERP.HYPERLIQUID'), true);
 
-  const universeBySymbol = new Map([
-    ['SOL-USD', sol.spotInst],
-    ['SOL-PERP.HYPERLIQUID', sol.perpInst],
-  ]);
-  const plan = planRebalanceOrders({
-    cappedTargets: enforceExposureCaps(dual.targets, dual.holdExistingSymbols, positions, 100_000),
-    holdExistingSymbols: dual.holdExistingSymbols,
-    positionsBySymbol: positions,
-    universeBySymbol,
-    equity: 100_000,
-    state: createInitialBotState(100_000),
-    isFlattenOnly: false,
-  });
-  assert.equal(plan.closeOrders.length, 0);
+  // Directional -1.35% stop spares carry pairs
+  const st = createInitialBotState(100_000, 5_000_000);
+  const stopped = detectDirectionalLegStops(
+    new Map([
+      ['ETH-USD', { symbol: 'ETH-USD', qty: 4, avgCost: 1600, markPrice: 1575, notional: 6300 }],
+      ['SOL-USD', { symbol: 'SOL-USD', qty: 20, avgCost: 60, markPrice: 58, notional: 1160 }],
+    ]),
+    new Set(['SOL']),
+    st,
+    5_000_000,
+  );
+  assert.equal(stopped.has('ETH-USD'), true);
+  assert.equal(stopped.has('SOL-USD'), false);
 
   // Triple-lock bind protection
-  const bindInfo = { orderId: 'ord_bind123', clientOrderId: 'mf1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' };
-  assert.equal(isProtectedBindOrder({ id: 'ord_bind123', symbol: 'ETH-USD', side: 'buy' }, bindInfo), true);
-  assert.equal(isProtectedBindOrder({ id: 'ord_other', client_order_id: 'mf1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' }, bindInfo), true);
-  assert.equal(isProtectedBindOrder({ id: 'ord_other', client_order_id: 'custom', symbol: 'BTC-USD', side: 'buy', limit_price: '1' }, bindInfo), true);
-  assert.equal(isProtectedBindOrder({ id: 'ord_race', client_order_id: 'mf1.deadbeef.101', symbol: 'BTC-USD', side: 'buy', limit_price: '48500' }, bindInfo), false);
-});
-
-test('PREDICTED.json validation, <= 65% gross / <= 22% net beta caps, and $1,200-$2,400 pace slices', () => {
-  const predictedBytes = readFileSync(resolve('PREDICTED.json'));
-  const parsed = validatePredictedPayload(predictedBytes);
-  assert.equal(parsed.order.symbol, 'BTC-USD');
-  assert.match(parsed.order.client_order_id, /^mf1:[a-z2-7]{40}$/);
-
-  const btc = makeAsset('BTC', {
-    perpCtx: {
-      base: 'BTC',
-      markPx: 48680,
-      oraclePx: 48680,
-      midPx: 48680,
-      bid: 48679,
-      ask: 48681,
-      spreadBps: 0.41,
-      fundingHr: 0.000012, // +0.0012%/hr -> qualifies for pace micro-carry while windowFills < 14
-      dayNtlVlm: 500_000_000,
-    },
-    spotQuote: { bid: 48674, ask: 48676, mid: 48675, spreadBps: 0.41 },
-    // Flat choppy candles so directional doesn't claim BTC
-    candles: Array.from({ length: 44 }, (_, i) => {
-      const px = 48675 + (i % 2 === 0 ? 15 : -15);
-      return { t: i * 900_000, o: px, h: px + 10, l: px - 10, c: px, v: 100 };
-    }),
-  });
-
-  const dual = buildDualSleeveTargets({
-    assets: [btc],
-    positionsBySymbol: new Map(),
-    equity: 100_000,
-    windowFills: 2,
-  });
-  assert.equal(dual.diagnostics.paceSliceUsed, true);
-  const paceSpot = dual.targets.get('BTC-USD');
-  const pacePerp = dual.targets.get('BTC-PERP.HYPERLIQUID');
-  assert.ok(paceSpot.targetNotional >= PACE_SLICE_MIN_USD && paceSpot.targetNotional <= PACE_SLICE_MAX_USD);
-  assert.equal(paceSpot.targetNotional + pacePerp.targetNotional, 0);
-
-  // Verify directional leg adverse stop triggers at <= -1.35% without touching carried bases
-  const st = createInitialBotState(100_000, 5_000_000);
-  const posMap = new Map([
-    ['ETH-USD', { symbol: 'ETH-USD', qty: 4, avgCost: 1600, markPrice: 1575, notional: 6300 }],
-    ['BTC-USD', { symbol: 'BTC-USD', qty: 0.1, avgCost: 48000, markPrice: 47000, notional: 4700 }],
-  ]);
-  const stopped = detectDirectionalLegStops(posMap, new Set(['BTC']), st, 5_000_000);
-  assert.equal(stopped.has('ETH-USD'), true);
-  assert.equal(stopped.has('BTC-USD'), false);
+  const bindInfo = { orderId: parsed.receipt.order_id, clientOrderId: parsed.order.client_order_id };
+  assert.equal(isProtectedBindOrder({ id: parsed.receipt.order_id, symbol: 'ETH-USD', side: 'buy' }, bindInfo), true);
+  assert.equal(isProtectedBindOrder({ id: 'ord_x', client_order_id: 'mf1:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz' }, bindInfo), true);
+  assert.equal(isProtectedBindOrder({ id: 'ord_x', client_order_id: 'x', symbol: 'BTC-USD', side: 'buy', limit_price: '1' }, bindInfo), true);
+  assert.equal(isProtectedBindOrder({ id: 'ord_race', client_order_id: 'mf1.deadbeef.1', symbol: 'BTC-USD', side: 'buy', limit_price: '48500' }, bindInfo), false);
 });

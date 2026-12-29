@@ -1,26 +1,23 @@
-// Dual-Sleeve Helios Spot-Perp Carry & Funding-Smart Kaufman-ER Signal Engine:
-//   Sleeve A: Delta-Neutral Spot-vs-Perp Positive Funding Carry (net delta ~ 0)
-//   Sleeve B: Low-Beta Kaufman-ER (ER >= 0.26) Momentum with Funding-Smart Spot/Perp Routing
+// Dual-Sleeve Helios Spot-Perp Quant v2 Signal Engine:
+//   Sleeve A: Spot-First 1:1 Delta-Matched High-Funding Carry (fundingHr >= +0.0030%/hr, spread <= 3.0 bps)
+//   Sleeve B: Anti-Whipsaw Kaufman-ER (ER >= 0.30) Momentum with Major Spot Longs & Hyperliquid Perps
 //   Feed-Blip Protection: Emits HOLD_EXISTING on transient missing quotes/candles.
 
-export const CARRY_ENTRY_FUNDING_HR = 0.000020; // +0.0020%/hr (~+17.52% APR)
-export const CARRY_UNWIND_FUNDING_HR = -0.000003; // -0.0003%/hr unwind threshold
-export const MAX_CARRY_COMBINED_SPREAD_BPS = 10.0;
-export const CARRY_MIN_BASIS_BPS = -4.0;
-export const CARRY_MAX_BASIS_BPS = 45.0;
-export const CARRY_UNWIND_MIN_BASIS_BPS = -22.0;
-export const CARRY_UNWIND_MAX_BASIS_BPS = 65.0;
+export const CARRY_ENTRY_FUNDING_HR = 0.000030; // +0.0030%/hr (~+26.28% APR)
+export const CARRY_UNWIND_FUNDING_HR = 0.000005; // hold until fundingHr < +0.0005%/hr
+export const MAX_CARRY_COMBINED_SPREAD_BPS = 3.0;
+export const CARRY_MIN_BASIS_BPS = -3.0;
+export const CARRY_MAX_BASIS_BPS = 40.0;
+export const CARRY_UNWIND_MIN_BASIS_BPS = -18.0;
+export const CARRY_UNWIND_MAX_BASIS_BPS = 60.0;
 
-export const MAX_CARRY_PAIR_LEG_FRAC = 0.18; // up to 18% spot + 18% short perp per pair
-export const MAX_TOTAL_CARRY_GROSS_FRAC = 0.36; // <= 36% total carry gross
+export const MAX_CARRY_PAIR_LEG_FRAC = 0.14; // up to 14% spot + 14% 1:1 matched short perp per pair
+export const MAX_TOTAL_CARRY_GROSS_FRAC = 0.28; // <= 28% total carry gross inside <= 55% portfolio gross
 
-export const MIN_KAUFMAN_ER_ENTRY = 0.26;
-export const MIN_KAUFMAN_ER_HOLD = 0.16;
-export const MAX_DIRECTIONAL_SPREAD_BPS = 8.0;
-export const PACE_TARGET_WINDOW_FILLS = 14;
-export const PACE_SLICE_MIN_USD = 1_200;
-export const PACE_SLICE_MAX_USD = 2_400;
-const PACE_MAJOR_BASES = new Set(['BTC', 'ETH', 'SOL']);
+export const MIN_KAUFMAN_ER_ENTRY = 0.30;
+export const MIN_KAUFMAN_ER_HOLD = 0.18;
+export const MAX_DIRECTIONAL_SPREAD_BPS = 6.5;
+export const DIRECTIONAL_TARGET_LEG_FRAC = 0.13; // steady 13% target per aligned signal (max 2 -> 26% <= 28% net)
 
 export function computeKaufmanER(closes, period = 16) {
   if (!Array.isArray(closes) || closes.length < period + 1) return null;
@@ -213,14 +210,14 @@ export function evaluateDirectionalSignal(asset, openSymbolDir = 0, config = {})
   const bearishAligned = emaFast < emaSlow * 0.9985 && emaSlow <= emaAnchor * 1.0005 && rsi >= 22;
 
   if (bullishAligned) {
-    // Preferentially route LONG to Spot <BASE>-USD whenever perp funding > 0 (eliminates long funding bleed!)
-    const preferSpot = Boolean(
+    // Route BTC/ETH/SOL/XRP/DOGE longs to deep-liquidity Spot <BASE>-USD (zero long funding!)
+    const canUseMajorSpot = Boolean(
       asset.spotInst &&
+      !asset.spotInst.closeOnly &&
       asset.spotQuote &&
-      (asset.spotQuote.spreadBps ?? 999) <= maxSpreadBps &&
-      (fundingHr > -0.000005 || !asset.perpInst),
+      (asset.spotQuote.spreadBps ?? 999) <= maxSpreadBps,
     );
-    if (preferSpot) {
+    if (canUseMajorSpot) {
       return {
         action: 'LONG',
         direction: 1,
@@ -233,26 +230,27 @@ export function evaluateDirectionalSignal(asset, openSymbolDir = 0, config = {})
         score: trendSpread * 100 * er,
       };
     }
+    // Altcoin longs (where thin Spot is excluded) route via liquid Hyperliquid Perps when funding is moderate
     const perpSpread = asset.perpCtx?.spreadBps ?? 999;
-    if (asset.perpInst && perpSpread <= maxSpreadBps && fundingHr <= 0) {
+    if (asset.perpInst && !asset.perpInst.closeOnly && perpSpread <= maxSpreadBps && fundingHr <= 0.000020) {
       return {
         action: 'LONG',
         direction: 1,
         targetInstrument: asset.perpInst,
-        routeMode: 'perp_negative_funding_rebate',
+        routeMode: 'alt_perp_momentum_long',
         er,
         rsi,
         fundingHr,
         spreadBps: perpSpread,
-        score: trendSpread * 100 * er,
+        score: trendSpread * 100 * er - Math.max(0, fundingHr) * 200,
       };
     }
   }
 
-  if (bearishAligned && asset.perpInst?.shortable && asset.perpCtx) {
+  if (bearishAligned && asset.perpInst?.shortable && !asset.perpInst.closeOnly && asset.perpCtx) {
     const perpSpread = asset.perpCtx.spreadBps ?? 999;
-    // Route SHORT to <BASE>-PERP.HYPERLIQUID on weak positive-funding coins (earns funding + short alpha!)
-    if (perpSpread <= maxSpreadBps && fundingHr >= 0) {
+    // Route SHORT signals to <BASE>-PERP.HYPERLIQUID on non-negative / mild funding coins
+    if (perpSpread <= maxSpreadBps && fundingHr >= -0.000005) {
       return {
         action: 'SHORT',
         direction: -1,
@@ -262,7 +260,7 @@ export function evaluateDirectionalSignal(asset, openSymbolDir = 0, config = {})
         rsi,
         fundingHr,
         spreadBps: perpSpread,
-        score: Math.abs(trendSpread) * 100 * er + fundingHr * 500,
+        score: Math.abs(trendSpread) * 100 * er + Math.max(0, fundingHr) * 500,
       };
     }
   }
@@ -274,22 +272,22 @@ export function evaluateDirectionalSignal(asset, openSymbolDir = 0, config = {})
  * Builds combined Sleeve A (delta-neutral Spot+Perp carry) + Sleeve B (funding-smart Kaufman-ER)
  * target notional map across symbols, plus calibrated $1,200-$2,400 slice pacing while windowFills < 14.
  */
-export function buildDualSleeveTargets({ assets, positionsBySymbol, equity, windowFills = 0, config = {} }) {
-  const targets = new Map(); // symbol -> { targetNotional, sleeve, holdExisting, price, instrument, pairBase }
+export function buildDualSleeveTargets({ assets, positionsBySymbol, equity, config = {} }) {
+  const targets = new Map();
   const holdExistingSymbols = new Set();
-  const diagnostics = { carryPairs: [], directional: [], paceSliceUsed: false };
+  const diagnostics = { carryPairs: [], directional: [] };
 
-  // Detect existing open legs per base
+  // Detect existing open carry pairs (including 1st-slice $250+ pairs)
   const carriedBases = new Set();
   for (const asset of assets) {
     const spotPos = asset.spotInst ? (positionsBySymbol.get(asset.spotInst.symbol)?.notional ?? 0) : 0;
     const perpPos = asset.perpInst ? (positionsBySymbol.get(asset.perpInst.symbol)?.notional ?? 0) : 0;
-    if (spotPos > equity * 0.008 && perpPos < -equity * 0.008) {
+    if (spotPos >= 200 && perpPos <= -200) {
       carriedBases.add(asset.base);
     }
   }
 
-  // 1. Evaluate Sleeve A: Delta-Neutral Spot + Perp Carry
+  // 1. Evaluate Sleeve A: Spot-First 1:1 Delta-Matched High-Funding Carry
   const carryCandidates = [];
   for (const asset of assets) {
     const isCarried = carriedBases.has(asset.base);
@@ -319,27 +317,35 @@ export function buildDualSleeveTargets({ assets, positionsBySymbol, equity, wind
       (MAX_TOTAL_CARRY_GROSS_FRAC / 2) / pairCount,
     );
     if (usedCarryGrossFrac + 2 * perLegFrac > MAX_TOTAL_CARRY_GROSS_FRAC + 1e-9) break;
-    const legDollars = equity * perLegFrac;
+    const desiredSpotLegDollars = Math.round(equity * perLegFrac * 100) / 100;
+    const heldSpotNotional = Math.max(0, positionsBySymbol.get(asset.spotInst.symbol)?.notional ?? 0);
 
+    // Spot builds first in <= $2,200 slices; Perp short targets 1:1 against ACTUAL held Spot notional
+    // (plus bot.mjs immediately hedges any newly filled Spot carry slice 1:1 in the same cycle).
     targets.set(asset.spotInst.symbol, {
       symbol: asset.spotInst.symbol,
       instrument: asset.spotInst,
-      targetNotional: legDollars,
+      targetNotional: desiredSpotLegDollars,
       sleeve: 'carry_spot_long',
       pairBase: asset.base,
       refPrice: asset.spotQuote.mid,
       bid: asset.spotQuote.bid,
       ask: asset.spotQuote.ask,
+      bidSize: asset.spotQuote.bidSize ?? 0,
+      askSize: asset.spotQuote.askSize ?? 0,
     });
     targets.set(asset.perpInst.symbol, {
       symbol: asset.perpInst.symbol,
       instrument: asset.perpInst,
-      targetNotional: -legDollars,
+      targetNotional: heldSpotNotional > 0 ? -heldSpotNotional : 0,
+      desiredFullCarryShort: -desiredSpotLegDollars,
       sleeve: 'carry_perp_short',
       pairBase: asset.base,
       refPrice: asset.perpCtx.midPx || asset.perpCtx.markPx,
       bid: asset.perpCtx.bid,
       ask: asset.perpCtx.ask,
+      bidSize: 0,
+      askSize: 0,
     });
 
     usedCarryGrossFrac += 2 * perLegFrac;
@@ -348,20 +354,21 @@ export function buildDualSleeveTargets({ assets, positionsBySymbol, equity, wind
       fundingHr: ev.fundingHr,
       basisBps: ev.basisBps,
       combinedSpreadBps: ev.combinedSpreadBps,
-      legDollars,
+      desiredSpotLegDollars,
+      heldSpotNotional,
     });
   }
 
   const carryUsedBases = new Set(diagnostics.carryPairs.map((p) => p.base));
 
-  // 2. Evaluate Sleeve B: Low-Beta Kaufman-ER Momentum & Funding-Smart Routing
+  // 2. Evaluate Sleeve B: Anti-Whipsaw Kaufman-ER (ER >= 0.30) Momentum
   const dirCandidates = [];
   for (const asset of assets) {
     if (carryUsedBases.has(asset.base)) continue;
 
     const spotHeld = asset.spotInst ? (positionsBySymbol.get(asset.spotInst.symbol)?.notional ?? 0) : 0;
     const perpHeld = asset.perpInst ? (positionsBySymbol.get(asset.perpInst.symbol)?.notional ?? 0) : 0;
-    const openDir = (spotHeld + perpHeld) > equity * 0.005 ? 1 : (perpHeld < -equity * 0.005 ? -1 : 0);
+    const openDir = (spotHeld + perpHeld) > 200 ? 1 : (perpHeld < -200 ? -1 : 0);
 
     const sig = evaluateDirectionalSignal(asset, openDir, config);
     if (sig.action === 'HOLD_EXISTING') {
@@ -382,9 +389,8 @@ export function buildDualSleeveTargets({ assets, positionsBySymbol, equity, wind
     const refPrice = isSpot ? quote?.mid : (quote?.midPx || quote?.markPx);
     if (!(refPrice > 0)) continue;
 
-    // Conservative 9% to 11% sizing scaled by ER for low MPPM(gamma=10) daily variance
-    const baseFrac = Math.min(0.11, 0.075 + (sig.er - 0.26) * 0.08);
-    const signedNotional = sig.direction * equity * baseFrac;
+    // Stationary target weight per conviction signal avoids continuous ER-jiggle rebalance churn
+    const signedNotional = sig.direction * equity * DIRECTIONAL_TARGET_LEG_FRAC;
 
     targets.set(inst.symbol, {
       symbol: inst.symbol,
@@ -395,6 +401,8 @@ export function buildDualSleeveTargets({ assets, positionsBySymbol, equity, wind
       refPrice,
       bid: quote?.bid ?? refPrice,
       ask: quote?.ask ?? refPrice,
+      bidSize: isSpot ? (quote?.bidSize ?? 0) : 0,
+      askSize: isSpot ? (quote?.askSize ?? 0) : 0,
     });
     diagnostics.directional.push({
       symbol: inst.symbol,
@@ -403,55 +411,6 @@ export function buildDualSleeveTargets({ assets, positionsBySymbol, equity, wind
       routeMode: sig.routeMode ?? sig.reason,
       targetNotional: signedNotional,
     });
-  }
-
-  // 3. Calibrated $1,200-$2,400 collared-limit delta-neutral carry slice pacing while windowFills < 14
-  if (usedCarryGrossFrac === 0 && holdExistingSymbols.size === 0 && windowFills < PACE_TARGET_WINDOW_FILLS) {
-    const directionalBases = new Set(
-      [...targets.keys()].map((s) => s.split('-')[0]),
-    );
-    const pacePair = assets
-      .filter(
-        (a) =>
-          PACE_MAJOR_BASES.has(a.base) &&
-          !directionalBases.has(a.base) &&
-          a.spotInst &&
-          a.perpInst?.shortable &&
-          a.spotQuote &&
-          a.perpCtx &&
-          (a.spotQuote.spreadBps ?? 99) + (a.perpCtx.spreadBps ?? 99) <= 5.0 &&
-          ((a.perpCtx.midPx || a.perpCtx.markPx) - a.spotQuote.mid) / a.spotQuote.mid * 10_000 >= -3.0 &&
-          a.perpCtx.fundingHr >= 0.000005, // >= +0.0005%/hr positive carry micro-pair
-      )
-      .sort((a, b) => b.perpCtx.fundingHr - a.perpCtx.fundingHr)[0];
-
-    if (pacePair) {
-      const sliceUsd = Math.min(
-        PACE_SLICE_MAX_USD,
-        Math.max(PACE_SLICE_MIN_USD, Math.round(equity * (windowFills % 4 < 2 ? 0.016 : 0.022))),
-      );
-      targets.set(pacePair.spotInst.symbol, {
-        symbol: pacePair.spotInst.symbol,
-        instrument: pacePair.spotInst,
-        targetNotional: sliceUsd,
-        sleeve: 'pace_carry_spot_long',
-        pairBase: pacePair.base,
-        refPrice: pacePair.spotQuote.mid,
-        bid: pacePair.spotQuote.bid,
-        ask: pacePair.spotQuote.ask,
-      });
-      targets.set(pacePair.perpInst.symbol, {
-        symbol: pacePair.perpInst.symbol,
-        instrument: pacePair.perpInst,
-        targetNotional: -sliceUsd,
-        sleeve: 'pace_carry_perp_short',
-        pairBase: pacePair.base,
-        refPrice: pacePair.perpCtx.midPx || pacePair.perpCtx.markPx,
-        bid: pacePair.perpCtx.bid,
-        ask: pacePair.perpCtx.ask,
-      });
-      diagnostics.paceSliceUsed = true;
-    }
   }
 
   return {

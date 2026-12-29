@@ -1,26 +1,27 @@
-// MPPM(gamma=10) UTC Split Profit-Lock Ratchet, -0.28% Hard Daily Drawdown Shield,
-// Portfolio Gross (<= 65%) & Net Beta (<= 22%) Enforcer, 10m HTTP 422 Backoff,
-// and Triple-Lock Protection for the mf1: BTC-USD $1 Resting Bind Order.
+// MPPM(gamma=10) UTC Split Profit-Lock Ratchet (Seamless 00:00Z Rollover), -0.25% Hard Daily Stop,
+// Portfolio Gross (<= 55%) & Net Beta (<= 28%) Enforcer, 90s HTTP 422 Cooldown,
+// 30m Anti-Whipsaw Directional Flip-Lock, and Triple-Lock Protection for the mf1: BTC-USD $1 Bind Order.
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-export const MAX_PORTFOLIO_GROSS_FRAC = 0.65; // >= 35% free USD margin/cash buffer -> zero liquidation risk
-export const MAX_NET_BETA_FRAC = 0.22; // |long - short| <= 22% equity
-export const MAX_SINGLE_ORDER_FRAC = 0.10; // <= 10% equity per single order (venue cap is 25%)
-export const MIN_REBALANCE_NOTIONAL_FRAC = 0.009; // 0.9% deadband ($900 on $100k)
-export const HARD_DAILY_STOP_RETURN = -0.0028; // -0.28% hard daily split stop
+export const MAX_PORTFOLIO_GROSS_FRAC = 0.55; // >= 45% free USD margin/cash buffer -> zero liquidation risk
+export const MAX_NET_BETA_FRAC = 0.28; // |long - short| <= 28% equity
+export const MAX_ORDER_SLICE_USD = 2_200; // <= $2,200 cap per order slice to clear Spot 1m volume_cap
+export const MIN_RETRY_SLICE_USD = 250; // minimum notional ($250) for volume_cap max_qty * 0.88 retry
+export const REBALANCE_DEADBAND_FRAC = 0.06; // 6% anti-whipsaw rebalance deadband
+export const CARRY_HEDGE_DEADBAND_USD = 250; // $250 tight 1:1 delta-matching threshold for Perp carry hedge
+export const HARD_DAILY_STOP_RETURN = -0.0025; // -0.25% hard daily split stop
 export const PER_LEG_DIRECTIONAL_STOP_PCT = -0.0135; // -1.35% single directional leg adverse stop
-export const HTTP_422_BACKOFF_MS = 10 * 60 * 1000; // 10-minute per-symbol HTTP 422 backoff
-export const STOP_COOLDOWN_MS = 25 * 60 * 1000; // 25-minute cooldown after directional leg stop
-export const UTC_NEW_DAY_GRACE_SEC = 5; // rest flat until 00:00:05Z next UTC day
+export const HTTP_422_BACKOFF_MS = 90 * 1000; // 90-second per-symbol cooldown (never 10m!)
+export const FLIP_LOCK_COOLDOWN_MS = 30 * 60 * 1000; // 30-minute anti-whipsaw cooldown after closing directional leg
 
 // 4-Tier Profit-Lock Ratchet (peakReturn -> lockedFloorReturn)
 export const PROFIT_RATCHET_TIERS = [
   { peak: 0.0125, lock: 0.0090 }, // +1.25% -> lock +0.90%
   { peak: 0.0070, lock: 0.0048 }, // +0.70% -> lock +0.48%
   { peak: 0.0035, lock: 0.0022 }, // +0.35% -> lock +0.22%
-  { peak: 0.0015, lock: 0.0007 }, // +0.15% -> lock +0.07%
+  { peak: 0.0016, lock: 0.0008 }, // +0.16% -> lock +0.08%
 ];
 
 export function getUtcSplitClock(nowMs = Date.now()) {
@@ -41,6 +42,7 @@ export function createInitialBotState(equity, nowMs = Date.now()) {
     dailyLockReason: null,
     orderSeq: Math.floor(nowMs / 1000),
     symbolBackoffUntil: {},
+    symbolFlipLockUntil: {},
     windowFills: 0,
   };
 }
@@ -55,6 +57,9 @@ export function loadPersistentState(filePath, currentEquity, nowMs = Date.now())
           ...raw,
           symbolBackoffUntil: raw.symbolBackoffUntil && typeof raw.symbolBackoffUntil === 'object'
             ? raw.symbolBackoffUntil
+            : {},
+          symbolFlipLockUntil: raw.symbolFlipLockUntil && typeof raw.symbolFlipLockUntil === 'object'
+            ? raw.symbolFlipLockUntil
             : {},
         };
       }
@@ -83,22 +88,14 @@ export function computeRatchetFloor(peakReturn) {
 }
 
 /**
- * Evaluates & updates the UTC calendar-day split profit-lock ratchet and -0.28% hard daily stop.
- * Rests flat until 00:00:05Z next UTC day once triggered.
+ * Evaluates & updates the UTC calendar-day split profit-lock ratchet and -0.25% hard daily stop.
+ * At 00:00:00Z UTC rollover, seamlessly rolls utcDay state WITHOUT closing open positions!
+ * Flattens 100% to cash ONLY when a daily profit-lock ratchet floor or -0.25% stop triggers.
  */
 export function updateUtcSplitRatchet(state, equity, nowMs = Date.now()) {
-  const { utcDay, secondsIntoDay } = getUtcSplitClock(nowMs);
+  const { utcDay } = getUtcSplitClock(nowMs);
 
   if (state.utcDay !== utcDay) {
-    if (secondsIntoDay < UTC_NEW_DAY_GRACE_SEC) {
-      return {
-        shouldFlattenAndRest: true,
-        reason: 'awaiting_00:00:05Z_utc_split_boundary',
-        dayReturn: 0,
-        peakReturn: 0,
-        ratchetFloorReturn: state.ratchetFloorReturn,
-      };
-    }
     state.utcDay = utcDay;
     state.dayOpenEquity = equity;
     state.dayPeakEquity = equity;
@@ -169,9 +166,19 @@ export function isSymbolIn422Backoff(state, symbol, nowMs = Date.now()) {
   return Number.isFinite(until) && until > nowMs;
 }
 
+export function recordSymbolFlipLock(state, symbol, nowMs = Date.now(), durationMs = FLIP_LOCK_COOLDOWN_MS) {
+  if (!state.symbolFlipLockUntil) state.symbolFlipLockUntil = {};
+  state.symbolFlipLockUntil[symbol] = Math.max(Number(state.symbolFlipLockUntil[symbol] ?? 0), nowMs + durationMs);
+}
+
+export function isSymbolFlipLocked(state, symbol, nowMs = Date.now()) {
+  const until = Number(state?.symbolFlipLockUntil?.[symbol] ?? 0);
+  return Number.isFinite(until) && until > nowMs;
+}
+
 /**
  * Evaluates unhedged directional positions against a -1.35% adverse mark stop so no single
- * Sleeve B trade can erode the -0.28% UTC daily split budget. Delta-neutral carry pairs are exempt.
+ * Sleeve B trade can erode the -0.25% UTC daily split budget. Delta-neutral carry pairs are exempt.
  */
 export function detectDirectionalLegStops(positionsBySymbol, carriedBases, state, nowMs = Date.now()) {
   const stoppedSymbols = new Set();
@@ -183,7 +190,7 @@ export function detectDirectionalLegStops(positionsBySymbol, carriedBases, state
     const signedPnlPct = pos.qty > 0 ? rawMove : -rawMove;
     if (signedPnlPct <= PER_LEG_DIRECTIONAL_STOP_PCT) {
       stoppedSymbols.add(symbol);
-      recordSymbol422Backoff(state, symbol, nowMs, STOP_COOLDOWN_MS);
+      recordSymbolFlipLock(state, symbol, nowMs, FLIP_LOCK_COOLDOWN_MS);
     }
   }
   return stoppedSymbols;
@@ -226,17 +233,25 @@ export function enforceExposureCaps(targetsMap, holdExistingSymbols, positionsBy
     }
   }
 
-  // 2. Enforce Total Gross Exposure <= 0.65x across all targets + held positions
+  // 2. Enforce Total Gross Exposure <= 0.55x across all targets + held positions
+  // Reserve full paired carry gross (desiredFullCarryShort) from slice 1 so multi-slice carry never overshoots 55%.
   const maxGrossDollars = equity * MAX_PORTFOLIO_GROSS_FRAC;
   let targetGross = 0;
   for (const item of capped.values()) {
-    targetGross += Math.abs(item.targetNotional);
+    const plannedAbs = Math.max(
+      Math.abs(item.targetNotional),
+      Math.abs(Number(item.desiredFullCarryShort ?? 0)),
+    );
+    targetGross += plannedAbs;
   }
   if (heldGross + targetGross > maxGrossDollars && targetGross > 0) {
     const availGross = Math.max(0, maxGrossDollars - heldGross);
     const grossScale = Math.min(1, availGross / targetGross);
     for (const item of capped.values()) {
       item.targetNotional *= grossScale;
+      if (item.desiredFullCarryShort !== undefined) {
+        item.desiredFullCarryShort *= grossScale;
+      }
     }
   }
 
