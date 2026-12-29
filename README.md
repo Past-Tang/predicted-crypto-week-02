@@ -2,7 +2,7 @@
 [![rank](https://make.fun/badge/predicted-crypto-week-02/Past-Tang/predicted-crypto-week-02/rank.svg)](https://make.fun/bounty/predicted-crypto-week-02/leaderboard?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
 [![reward](https://make.fun/badge/predicted-crypto-week-02/Past-Tang/predicted-crypto-week-02/reward.svg)](https://make.fun/bounty/predicted-crypto-week-02?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
 
-# Helios Spot-Perp Quant — v2 (`predicted-crypto-week-02`)
+# Helios Spot-Perp Quant — v2.1 (`predicted-crypto-week-02`)
 
 Spot-first `1:1` delta-matched crypto carry and anti-whipsaw Kaufman-ER execution engine for **predicted.gg**, built specifically to maximize annualized **`MPPM(gamma=10)`** (365 UTC calendar-day periods/year) with ultra-low `max_drawdown` and zero liquidation risk.
 
@@ -20,9 +20,9 @@ Bound fresh Genesis-clean agent: **`helios-spot-perp-quant`** (*Helios Spot-Perp
 3. **Sleeve B — Anti-Whipsaw Directional Engine (`<= 28%` Net, `<= 55%` Gross) ([`src/carry-signals.mjs`](./src/carry-signals.mjs), [`src/risk-ratchet.mjs`](./src/risk-ratchet.mjs))**:
    - Requires Kaufman Efficiency Ratio `ER >= 0.30` (`0.18` hold hysteresis), aligned `EMA(9)/EMA(24)/EMA(42)`, Wilder `RSI(14)` bounds, `6%` anti-churn rebalance deadband, and `30m` per-symbol flip-lock cooldown after closing any directional leg.
    - Routes `BTC / ETH / SOL / XRP / DOGE` longs to **Spot `<BASE>-USD`** (eliminating long perpetual funding bleed) and routes shorts and altcoin momentum to **`<BASE>-PERP.HYPERLIQUID`**.
-4. **Seamless `00:00Z` UTC Rollover & `MPPM(gamma=10)` Split Ratchet ([`src/risk-ratchet.mjs`](./src/risk-ratchet.mjs))**:
+4. **Seamless `00:00Z` UTC Rollover & Dynamic High-Water-Mark Trailing Ratchet ([`src/risk-ratchet.mjs`](./src/risk-ratchet.mjs))**:
    - Rolls `utcDay`, `dayOpenEquity`, and `dayPeakEquity` seamlessly at `00:00:00Z` with **zero midnight position closes**, keeping healthy carry and trend legs open without unnecessary taker drag.
-   - **4-Tier Daily Profit-Lock Ratchet**: `+0.16% -> lock +0.08%`, `+0.35% -> lock +0.22%`, `+0.70% -> lock +0.48%`, `+1.25% -> lock +0.90%`, paired with a **`-0.25%` daily hard stop** and **`<= 55%` total gross cap** (`>= 45%` free USD buffer).
+   - **Dynamic Asymmetric Trailing Ratchet (v2.1)**: Arms `+0.08%` floor once `dayPeakReturn >= +0.18%`, and once `dayPeakReturn >= +0.35%` trails the lock floor continuously at **`dayPeakReturn - 0.14%`** (e.g. `+0.50% -> +0.36%`, `+1.00% -> +0.86%`, `+1.80% -> +1.66%` — uncapped breakout upside while locking `80%+` of gains on pullback), paired with a **`-0.24%` daily hard stop** and **`<= 55%` total gross cap** (`>= 45%` free USD buffer).
    - Preserves `HOLD_EXISTING` transient feed-blip protection and **triple-lock protection** (`order_id`, `mf1:` prefix, `$1` `BTC-USD` price) so the resting bind order is never cancelled.
 5. **Offline Sandbox Entrypoint ([`main.ts`](./main.ts))**:
    - Validates `PREDICTED.json` (`<= 16,384` bytes, `handle`, `^mf1:[a-z2-7]{40}$` nonce, resting `filled_qty == 0` `BTC-USD` bind order, and Ed25519 receipt signature) and writes byte-identical `MAKEFUN_OUTPUT_DIR/PREDICTED.json`.

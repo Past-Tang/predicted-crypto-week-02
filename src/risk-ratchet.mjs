@@ -1,4 +1,4 @@
-// MPPM(gamma=10) UTC Split Profit-Lock Ratchet (Seamless 00:00Z Rollover), -0.25% Hard Daily Stop,
+// MPPM(gamma=10) Dynamic High-Water-Mark Trailing Ratchet (Seamless 00:00Z Rollover), -0.24% Hard Daily Stop,
 // Portfolio Gross (<= 55%) & Net Beta (<= 28%) Enforcer, 90s HTTP 422 Cooldown,
 // 30m Anti-Whipsaw Directional Flip-Lock, and Triple-Lock Protection for the mf1: BTC-USD $1 Bind Order.
 
@@ -11,18 +11,19 @@ export const MAX_ORDER_SLICE_USD = 2_200; // <= $2,200 cap per order slice to cl
 export const MIN_RETRY_SLICE_USD = 250; // minimum notional ($250) for volume_cap max_qty * 0.88 retry
 export const REBALANCE_DEADBAND_FRAC = 0.06; // 6% anti-whipsaw rebalance deadband
 export const CARRY_HEDGE_DEADBAND_USD = 250; // $250 tight 1:1 delta-matching threshold for Perp carry hedge
-export const HARD_DAILY_STOP_RETURN = -0.0025; // -0.25% hard daily split stop
+export const HARD_DAILY_STOP_RETURN = -0.0024; // -0.24% hard daily split stop
 export const PER_LEG_DIRECTIONAL_STOP_PCT = -0.0135; // -1.35% single directional leg adverse stop
 export const HTTP_422_BACKOFF_MS = 90 * 1000; // 90-second per-symbol cooldown (never 10m!)
 export const FLIP_LOCK_COOLDOWN_MS = 30 * 60 * 1000; // 30-minute anti-whipsaw cooldown after closing directional leg
 
-// 4-Tier Profit-Lock Ratchet (peakReturn -> lockedFloorReturn)
-export const PROFIT_RATCHET_TIERS = [
-  { peak: 0.0125, lock: 0.0090 }, // +1.25% -> lock +0.90%
-  { peak: 0.0070, lock: 0.0048 }, // +0.70% -> lock +0.48%
-  { peak: 0.0035, lock: 0.0022 }, // +0.35% -> lock +0.22%
-  { peak: 0.0016, lock: 0.0008 }, // +0.16% -> lock +0.08%
-];
+// Dynamic High-Water-Mark Asymmetric Trailing Ratchet (v2.1):
+//   1. Once dayPeakReturn >= +0.18%, arm initial floor +0.08% (only flatten if dayReturn pulls back <= +0.08%).
+//   2. Once dayPeakReturn >= +0.35%, trail dynamic lock floor continuously at dayPeakReturn - 0.14%
+//      (e.g. +0.50% -> +0.36%, +1.00% -> +0.86%, +1.80% -> +1.66% — uncapped breakout upside!).
+export const RATCHET_TIER1_ARM_PEAK = 0.0018; // +0.18%
+export const RATCHET_TIER1_LOCK_FLOOR = 0.0008; // +0.08%
+export const DYNAMIC_TRAIL_START_PEAK = 0.0035; // +0.35%
+export const DYNAMIC_TRAIL_OFFSET = 0.0014; // 0.14% trailing distance below high-water mark
 
 export function getUtcSplitClock(nowMs = Date.now()) {
   const d = new Date(nowMs);
@@ -79,18 +80,20 @@ export function savePersistentState(filePath, state) {
 }
 
 export function computeRatchetFloor(peakReturn) {
-  for (const tier of PROFIT_RATCHET_TIERS) {
-    if (peakReturn >= tier.peak - 1e-12) {
-      return tier.lock;
-    }
+  if (!Number.isFinite(peakReturn)) return null;
+  if (peakReturn >= DYNAMIC_TRAIL_START_PEAK - 1e-12) {
+    return Math.round((peakReturn - DYNAMIC_TRAIL_OFFSET) * 1e8) / 1e8;
+  }
+  if (peakReturn >= RATCHET_TIER1_ARM_PEAK - 1e-12) {
+    return RATCHET_TIER1_LOCK_FLOOR;
   }
   return null;
 }
 
 /**
- * Evaluates & updates the UTC calendar-day split profit-lock ratchet and -0.25% hard daily stop.
+ * Evaluates & updates the UTC calendar-day Dynamic High-Water-Mark Trailing Ratchet and -0.24% hard daily stop.
  * At 00:00:00Z UTC rollover, seamlessly rolls utcDay state WITHOUT closing open positions!
- * Flattens 100% to cash ONLY when a daily profit-lock ratchet floor or -0.25% stop triggers.
+ * Flattens 100% to cash ONLY when dayReturn pulls back <= active trailing ratchet floor or <= -0.24% stop.
  */
 export function updateUtcSplitRatchet(state, equity, nowMs = Date.now()) {
   const { utcDay } = getUtcSplitClock(nowMs);

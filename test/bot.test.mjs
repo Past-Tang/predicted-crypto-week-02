@@ -17,6 +17,7 @@ import {
   evaluateDirectionalSignal,
 } from '../src/carry-signals.mjs';
 import {
+  computeRatchetFloor,
   createInitialBotState,
   detectDirectionalLegStops,
   enforceExposureCaps,
@@ -266,7 +267,16 @@ test('Sleeve B v2: ER >= 0.30 routes Major Longs to Spot, Alt Longs & Shorts to 
   assert.equal(isSymbolFlipLocked(state, 'ETH-USD', 10_000_000 + 31 * 60_000), false);
 });
 
-test('Seamless 00:00Z UTC Rollover (zero midnight flatten), 4-Tier Ratchet (+0.16%->+0.08%), and -0.25% Hard Stop', () => {
+test('Seamless 00:00Z UTC Rollover, Dynamic High-Water-Mark Trailing Ratchet (v2.1), and -0.24% Hard Stop', () => {
+  // Direct curve checks on computeRatchetFloor
+  assert.equal(computeRatchetFloor(0.0017), null);
+  assert.equal(computeRatchetFloor(0.0018), 0.0008); // +0.18% -> arm +0.08%
+  assert.equal(computeRatchetFloor(0.0034), 0.0008);
+  assert.equal(computeRatchetFloor(0.0035), 0.0021); // +0.35% -> +0.21% continuous trail begins
+  assert.equal(computeRatchetFloor(0.0050), 0.0036); // +0.50% -> +0.36%
+  assert.equal(computeRatchetFloor(0.0100), 0.0086); // +1.00% -> +0.86%
+  assert.equal(computeRatchetFloor(0.0180), 0.0166); // +1.80% -> +1.66%
+
   const day1 = Date.parse('2026-12-28T23:50:00Z');
   const state = createInitialBotState(100_000, day1);
 
@@ -277,24 +287,38 @@ test('Seamless 00:00Z UTC Rollover (zero midnight flatten), 4-Tier Ratchet (+0.1
   assert.equal(state.utcDay, '2026-12-29');
   assert.equal(state.dayOpenEquity, 100_100);
 
-  // Tier 1 ratchet (+0.16% -> lock +0.08%)
-  const peakTier1 = 100_100 * 1.00165;
-  r = updateUtcSplitRatchet(state, peakTier1, midnight01s + 60_000);
+  // Reaching +0.19% arms initial +0.08% floor WITHOUT flattening while trend continues!
+  r = updateUtcSplitRatchet(state, 100_100 * 1.0019, midnight01s + 60_000);
   assert.equal(r.shouldFlattenAndRest, false);
   assert.equal(r.ratchetFloorReturn, 0.0008);
 
-  // Pullback to +0.075% triggers profit-lock flatten
-  r = updateUtcSplitRatchet(state, 100_100 * 1.00075, midnight01s + 120_000);
+  // Trend extends uncapped to +0.50% -> trailing floor rises to +0.36% (still running!)
+  r = updateUtcSplitRatchet(state, 100_100 * 1.0050, midnight01s + 120_000);
+  assert.equal(r.shouldFlattenAndRest, false);
+  assert.equal(r.ratchetFloorReturn, 0.0036);
+
+  // Trend surges to +1.80% -> trailing floor rises to +1.66% (still running!)
+  r = updateUtcSplitRatchet(state, 100_100 * 1.0180, midnight01s + 180_000);
+  assert.equal(r.shouldFlattenAndRest, false);
+  assert.equal(r.ratchetFloorReturn, 0.0166);
+
+  // Minor dip to +1.70% (> +1.66% floor) keeps riding the breakout!
+  r = updateUtcSplitRatchet(state, 100_100 * 1.0170, midnight01s + 210_000);
+  assert.equal(r.shouldFlattenAndRest, false);
+
+  // Pullback through +1.66% floor (to +1.65%) locks >91% of peak gain!
+  r = updateUtcSplitRatchet(state, 100_100 * 1.0165, midnight01s + 240_000);
   assert.equal(r.shouldFlattenAndRest, true);
+  assert.match(r.reason, /profit_ratchet_lock/);
 
   // Next day 00:00:00Z rolls seamlessly and unlocks
   const day3Midnight = Date.parse('2026-12-30T00:00:00Z');
-  r = updateUtcSplitRatchet(state, 100_175, day3Midnight);
+  r = updateUtcSplitRatchet(state, 101_751.65, day3Midnight);
   assert.equal(r.shouldFlattenAndRest, false);
-  assert.equal(state.dayOpenEquity, 100_175);
+  assert.equal(state.dayOpenEquity, 101_751.65);
 
-  // -0.25% hard daily stop triggers flatten
-  r = updateUtcSplitRatchet(state, 100_175 * (1 - 0.00255), day3Midnight + 180_000);
+  // -0.24% hard daily stop triggers flatten
+  r = updateUtcSplitRatchet(state, 101_751.65 * (1 - 0.00245), day3Midnight + 180_000);
   assert.equal(r.shouldFlattenAndRest, true);
   assert.match(r.reason, /hard_daily_stop/);
 });
