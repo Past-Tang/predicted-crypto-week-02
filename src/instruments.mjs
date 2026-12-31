@@ -12,7 +12,18 @@ const STABLE_OR_SYNTHETIC_SKIP = new Set(['EURC', 'USDT', 'USDC']);
 // Restrict active Spot trading strictly to deep-liquidity majors to avoid 1m volume_cap bottlenecks;
 // altcoin trends route via liquid <BASE>-PERP.HYPERLIQUID perpetuals instead.
 export const LIQUID_SPOT_BASES = new Set(['BTC', 'ETH', 'SOL', 'XRP', 'DOGE']);
-export const MIN_PERP_DAY_VOLUME_USD = 1_500_000; // minimum 24h Hyperliquid notional volume for conviction perp sizing
+export const MIN_PERP_DAY_VOLUME_USD = 1_500_000; // minimum 24h Hyperliquid notional volume for new entries
+export const MAX_SPOT_ENTRY_SPREAD_BPS = 4.0;
+export const MAX_PERP_ENTRY_SPREAD_BPS = 6.0;
+export const SPOT_TOUCH_COLLAR_BPS = 4.0;
+export const SPOT_MID_COLLAR_BPS = 8.0;
+export const PERP_TOUCH_COLLAR_BPS = 6.0;
+export const PERP_MID_COLLAR_BPS = 10.0;
+export const EXIT_CROSS_COLLAR_BPS = 15.0;
+export const SPOT_DEPTH_PARTICIPATION = 0.50;
+export const PERP_L2_PARTICIPATION = 0.25;
+export const MAX_ROUND_TRIP_COST_BPS = 22.0;
+export const ASSUMED_TAKER_FEE_BPS = 4.5; // conservative per-leg taker fee assumption (9 bps round-trip)
 
 let cachedKrakenUsdPairs = null;
 let cachedKrakenPairsAt = 0;
@@ -36,9 +47,34 @@ export function inferDecimals(incrementText) {
   return clean.slice(dotIdx + 1).replace(/0+$/, '').length;
 }
 
-export function isLiquidSpotSymbol(symbol) {
-  const base = parseSpotBase(symbol);
-  return base !== null && LIQUID_SPOT_BASES.has(base);
+/**
+ * Synthesizes a safe close-only instrument descriptor from a raw /v1/positions entry whenever
+ * fresh /v1/instruments discovery omits a held symbol, guaranteeing emergency/wave flattening
+ * never skips any open long or short exposure.
+ */
+export function synthesizeHeldCloseInstrument(rawPosition) {
+  if (!rawPosition || typeof rawPosition.symbol !== 'string') return null;
+  const sym = rawPosition.symbol.trim();
+  if (!sym) return null;
+  const isSpot = rawPosition.instrument_type === 'spot' || (SPOT_SYMBOL_RE.test(sym) && !PERP_SYMBOL_RE.test(sym));
+  const base = (isSpot ? parseSpotBase(sym) : parsePerpBase(sym)) ?? sym.split('-')[0];
+  const qtyText = String(rawPosition.qty ?? '0').trim().replace(/^-/, '');
+  const qtyDecs = inferDecimals(qtyText);
+  const step = qtyDecs > 0 ? 10 ** (-qtyDecs) : 1;
+  return {
+    symbol: sym,
+    base,
+    instrumentType: isSpot ? 'spot' : 'perp',
+    qtyIncrement: step,
+    qtyDecimals: qtyDecs,
+    minQty: step,
+    priceIncrement: isSpot ? 0.01 : 0.0001,
+    priceDecimals: isSpot ? 2 : 4,
+    shortable: !isSpot,
+    closeOnly: true,
+    syntheticCloseFallback: true,
+    multiplier: Number(rawPosition.multiplier ?? 1) || 1,
+  };
 }
 
 export function normalizeCryptoInstrument(raw, allowCloseOnly = false) {
@@ -170,43 +206,116 @@ export function formatOrderQty(rawQty, instrument, opts = {}) {
   return instrument.qtyDecimals > 0 ? fixed.replace(/\.?0+$/, '') || '0' : String(Math.round(floored));
 }
 
+export function isLiquidSpotSymbol(symbol) {
+  const base = parseSpotBase(symbol);
+  return base !== null && LIQUID_SPOT_BASES.has(base);
+}
+
+function gcdBigInt(a, b) {
+  let x = a < 0n ? -a : a;
+  let y = b < 0n ? -b : b;
+  while (y !== 0n) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x === 0n ? 1n : x;
+}
+
+function computeLeastCommonStep(stepA, stepB) {
+  const SCALE = 1_000_000_000_000n; // 1e12 integer grid avoids IEEE-754 drift
+  const a = BigInt(Math.max(1, Math.round(stepA * Number(SCALE))));
+  const b = BigInt(Math.max(1, Math.round(stepB * Number(SCALE))));
+  const g = gcdBigInt(a, b);
+  const lcm = (a / g) * b;
+  return Number(lcm) / Number(SCALE);
+}
+
+function countSignificantDigits(numText) {
+  const digits = String(numText).replace('-', '').replace('.', '').replace(/^0+/, '');
+  return digits.length || 1;
+}
+
 /**
- * Formats a limit price strictly to instrument.priceIncrement, enforcing Hyperliquid's
- * <= 5 significant figures (or whole integer when >= 10,000) rule on perpetual contracts.
+ * Formats a limit price onto the exact LCM intersection of instrument.priceIncrement and
+ * Hyperliquid's <= 5 significant-figure (or whole-integer >= 10,000) rule.
+ * By default ('protective'), rounds buy upper caps DOWN and sell lower floors UP so an order
+ * never violates its maximum adverse collar; pass boundMode='aggressive' only when rounding outward.
  */
-export function formatLimitPrice(rawPrice, instrument, side = 'buy') {
+export function formatLimitPrice(rawPrice, instrument, side = 'buy', boundMode = 'protective') {
   const px = Number(rawPrice);
   if (!instrument || !Number.isFinite(px) || px <= 0) return null;
   const step = instrument.priceIncrement > 0 ? instrument.priceIncrement : 0.0001;
-  const roundFn = side === 'buy' ? Math.ceil : Math.floor;
-  const eps = side === 'buy' ? -1e-12 : 1e-12;
 
-  let adjusted = px;
+  // Protective bound: a buy ceiling rounds DOWN (floor); a sell floor rounds UP (ceil).
+  const useFloor = boundMode === 'aggressive' ? side === 'sell' : side === 'buy';
+  const roundFn = useFloor ? Math.floor : Math.ceil;
+  const eps = useFloor ? 1e-11 : -1e-11;
+
+  let effectiveGrid = step;
   if (instrument.instrumentType === 'perp') {
-    if (adjusted >= 10_000) {
-      // Any fractional price >= 10,000 exceeds 5 sig figs; whole numbers always pass Hyperliquid validation
-      const intStep = Math.max(1, Math.round(step));
-      adjusted = roundFn((adjusted + eps) / intStep) * intStep;
+    if (px >= 10_000) {
+      effectiveGrid = computeLeastCommonStep(step, 1.0);
     } else {
-      const magnitude = Math.floor(Math.log10(adjusted));
-      const sigStep = 10 ** (magnitude - 4); // <= 5 significant figures
-      const effectiveStep = Math.max(step, sigStep);
-      adjusted = roundFn((adjusted + eps) / effectiveStep) * effectiveStep;
-      if (adjusted >= 10_000) {
-        adjusted = roundFn(adjusted + eps);
-      }
+      const magnitude = Math.floor(Math.log10(px));
+      const sigStep = 10 ** (magnitude - 4);
+      effectiveGrid = computeLeastCommonStep(step, sigStep);
     }
-  } else {
-    adjusted = roundFn((adjusted + eps) / step) * step;
+  }
+
+  let adjusted = roundFn((px + eps) / effectiveGrid) * effectiveGrid;
+  if (instrument.instrumentType === 'perp' && adjusted >= 10_000) {
+    const intGrid = computeLeastCommonStep(step, 1.0);
+    adjusted = roundFn((adjusted + eps) / intGrid) * intGrid;
+  } else if (instrument.instrumentType === 'perp' && adjusted > 0 && adjusted < 10_000) {
+    // Re-verify sig-fig count if rounding crossed a power-of-10 boundary
+    const decsCheck = Math.min(10, Math.max(0, inferDecimals(effectiveGrid.toFixed(10))));
+    if (countSignificantDigits(adjusted.toFixed(decsCheck).replace(/\.?0+$/, '')) > 5) {
+      const mag2 = Math.floor(Math.log10(adjusted));
+      const grid2 = computeLeastCommonStep(step, 10 ** (mag2 - 4));
+      adjusted = roundFn((px + eps) / grid2) * grid2;
+      effectiveGrid = grid2;
+    }
   }
 
   if (!(adjusted > 0)) return null;
-  if (instrument.instrumentType === 'perp' && adjusted >= 10_000) {
+  if (instrument.instrumentType === 'perp' && adjusted >= 10_000 && Number.isInteger(Math.round(effectiveGrid * 1e8) / 1e8)) {
     return String(Math.round(adjusted));
   }
-  const decs = Math.min(10, Math.max(0, instrument.priceDecimals));
+  const gridDecs = inferDecimals(effectiveGrid.toFixed(10));
+  const decs = Math.min(10, Math.max(instrument.priceDecimals ?? 0, gridDecs));
   const text = adjusted.toFixed(decs);
   return decs > 0 ? text.replace(/\.?0+$/, '') : String(Math.round(adjusted));
+}
+
+export function isQuoteFresh(quote, nowMs = Date.now(), maxAgeMs = 2_000) {
+  if (!quote || !(quote.bid > 0) || !(quote.ask >= quote.bid)) return false;
+  if (quote.quotedAtMs === undefined || quote.quotedAtMs === null) return true;
+  const age = nowMs - Number(quote.quotedAtMs);
+  return Number.isFinite(age) && age >= -500 && age <= maxAgeMs;
+}
+
+/**
+ * Computes bounded crossing limit price using the tighter of touch collar and mid collar,
+ * rounded protectively onto the legal price grid, and verifies it still crosses touch.
+ */
+export function computeBoundedEntryLimitPrice({ side, bid, ask, mid, instrument }) {
+  if (!instrument || !(bid > 0) || !(ask >= bid)) return null;
+  const refMid = mid > 0 ? mid : (bid + ask) / 2;
+  const isSpot = instrument.instrumentType === 'spot';
+  const touchBps = isSpot ? SPOT_TOUCH_COLLAR_BPS : PERP_TOUCH_COLLAR_BPS;
+  const midBps = isSpot ? SPOT_MID_COLLAR_BPS : PERP_MID_COLLAR_BPS;
+
+  if (side === 'buy') {
+    const rawBound = Math.min(ask * (1 + touchBps / 10_000), refMid * (1 + midBps / 10_000));
+    const formatted = formatLimitPrice(rawBound, instrument, 'buy', 'protective');
+    if (!formatted || Number(formatted) + 1e-12 < ask) return null;
+    return formatted;
+  }
+  const rawBound = Math.max(bid * (1 - touchBps / 10_000), refMid * (1 - midBps / 10_000));
+  const formatted = formatLimitPrice(rawBound, instrument, 'sell', 'protective');
+  if (!formatted || Number(formatted) - 1e-12 > bid) return null;
+  return formatted;
 }
 
 async function getKnownKrakenUsdPairs(nowMs = Date.now()) {
@@ -312,9 +421,120 @@ export function extractHyperliquidContexts(payload) {
   return out;
 }
 
+/**
+ * Deduplicates candle timestamps, drops any open/incomplete bar (t + intervalMs > nowMs),
+ * validates OHLC integrity, and returns the longest trailing contiguous closed bar series.
+ */
+export function sanitizeClosedCandles(rows, intervalMs, nowMs = Date.now()) {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const byTs = new Map();
+  for (const r of rows) {
+    const t = Number(r?.t);
+    const o = Number(r?.o);
+    const h = Number(r?.h);
+    const l = Number(r?.l);
+    const c = Number(r?.c);
+    const v = Number(r?.v ?? 0);
+    if (!Number.isFinite(t) || t + intervalMs > nowMs) continue; // exclude open bar
+    if (!(c > 0) || !(o > 0) || !(l > 0) || !(h >= l)) continue;
+    if (h + 1e-9 < Math.max(o, c) || l - 1e-9 > Math.min(o, c)) continue;
+    byTs.set(t, { t, o, h, l, c, v: Number.isFinite(v) && v >= 0 ? v : 0 });
+  }
+  const sorted = [...byTs.values()].sort((a, b) => a.t - b.t);
+  if (sorted.length <= 1) return sorted;
+
+  // Keep longest trailing contiguous segment (exact intervalMs spacing)
+  let startIdx = 0;
+  for (let i = sorted.length - 1; i > 0; i -= 1) {
+    if (sorted[i].t - sorted[i - 1].t !== intervalMs) {
+      startIdx = i;
+      break;
+    }
+  }
+  return sorted.slice(startIdx);
+}
+
+export async function fetchPerpL2Book(base, timeoutMs = 8_000) {
+  const fetchedAtMs = Date.now();
+  const doc = await requestJson(HYPERLIQUID_API_URL, {
+    method: 'POST',
+    body: JSON.stringify({ type: 'l2Book', coin: base }),
+  }, timeoutMs);
+  const rawBids = doc?.levels?.[0] ?? [];
+  const rawAsks = doc?.levels?.[1] ?? [];
+  const bids = rawBids
+    .map((lvl) => ({ px: Number(lvl?.px), sz: Number(lvl?.sz) }))
+    .filter((lvl) => lvl.px > 0 && lvl.sz > 0);
+  const asks = rawAsks
+    .map((lvl) => ({ px: Number(lvl?.px), sz: Number(lvl?.sz) }))
+    .filter((lvl) => lvl.px > 0 && lvl.sz > 0);
+  if (bids.length === 0 || asks.length === 0 || asks[0].px < bids[0].px) {
+    return null;
+  }
+  const mid = (bids[0].px + asks[0].px) / 2;
+  const spreadBps = ((asks[0].px - bids[0].px) / mid) * 10_000;
+  return {
+    base,
+    bookTimeMs: Number(doc?.time ?? fetchedAtMs),
+    fetchedAtMs,
+    bid: bids[0].px,
+    ask: asks[0].px,
+    mid,
+    spreadBps,
+    bids,
+    asks,
+  };
+}
+
+/**
+ * Estimates conservative close-side VWAP and available executable depth across L2 levels.
+ * Long positions sell into bids; short positions buy from asks.
+ */
+export function estimateBookExecution(levels, targetQty, fallbackTouchPx = 0) {
+  const absQty = Math.abs(Number(targetQty));
+  if (!(absQty > 0)) return { vwap: fallbackTouchPx, filledQty: 0, fullDepthAvailable: true };
+  if (!Array.isArray(levels) || levels.length === 0) {
+    return {
+      vwap: fallbackTouchPx > 0 ? fallbackTouchPx : 0,
+      filledQty: 0,
+      fullDepthAvailable: false,
+    };
+  }
+  let rem = absQty;
+  let notional = 0;
+  let filled = 0;
+  for (const lvl of levels) {
+    if (!(lvl?.px > 0) || !(lvl?.sz > 0)) continue;
+    const take = Math.min(rem, lvl.sz);
+    notional += take * lvl.px;
+    filled += take;
+    rem -= take;
+    if (rem <= 1e-12) break;
+  }
+  const fullDepthAvailable = rem <= 1e-9;
+  const lastPx = levels[levels.length - 1]?.px || fallbackTouchPx;
+  if (!fullDepthAvailable && lastPx > 0) {
+    notional += rem * lastPx;
+  }
+  const vwap = (filled > 0 || lastPx > 0) ? notional / absQty : fallbackTouchPx;
+  return { vwap, filledQty: filled, fullDepthAvailable };
+}
+
+export function sumL2DepthWithinPrice(levels, limitPx, side) {
+  if (!Array.isArray(levels) || !(limitPx > 0)) return 0;
+  let total = 0;
+  for (const lvl of levels) {
+    if (!(lvl?.px > 0) || !(lvl?.sz > 0)) continue;
+    if (side === 'buy' && lvl.px <= limitPx + 1e-12) total += lvl.sz;
+    if (side === 'sell' && lvl.px >= limitPx - 1e-12) total += lvl.sz;
+  }
+  return total;
+}
+
 export async function fetchCandlesForBase(base, interval = '15m', barCount = 56, nowMs = Date.now()) {
   const intervalMs = interval === '1h' ? 60 * 60 * 1000 : 15 * 60 * 1000;
-  const startTime = nowMs - (barCount + 4) * intervalMs;
+  // Request +3 extra intervals so dropping the currently open bar still leaves >= barCount closed bars
+  const startTime = nowMs - (barCount + 5) * intervalMs;
   let rows = null;
   let lastError = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -338,18 +558,7 @@ export async function fetchCandlesForBase(base, interval = '15m', barCount = 56,
     if (lastError) throw lastError;
     return [];
   }
-  return rows
-    .map((r) => ({
-      t: Number(r.t),
-      o: Number(r.o),
-      h: Number(r.h),
-      l: Number(r.l),
-      c: Number(r.c),
-      v: Number(r.v),
-    }))
-    .filter((r) => Number.isFinite(r.t) && r.c > 0 && r.h >= r.l && r.l > 0)
-    .sort((a, b) => a.t - b.t)
-    .slice(-barCount);
+  return sanitizeClosedCandles(rows, intervalMs, nowMs).slice(-barCount);
 }
 
 export async function fetchCandles15mForBase(base, barCount = 56, nowMs = Date.now()) {
@@ -401,18 +610,39 @@ export async function collectLiveMarketSnapshot(baseUrl, apiKey, heldSymbols = n
     })
     .slice(0, Math.max(maxTrackedBases, heldBases.size));
 
-  const [candle15mSettled, candle1hSettled] = await Promise.all([
-    Promise.allSettled(candidateBases.map((base) => fetchCandles15mForBase(base, 56))),
-    Promise.allSettled(candidateBases.map((base) => fetchCandles1hForBase(base, 36))),
+  const snapshotFetchedAtMs = Date.now();
+  const [candle15mSettled, candle1hSettled, l2Settled] = await Promise.all([
+    Promise.allSettled(candidateBases.map((base) => fetchCandles15mForBase(base, 56, snapshotFetchedAtMs))),
+    Promise.allSettled(candidateBases.map((base) => fetchCandles1hForBase(base, 36, snapshotFetchedAtMs))),
+    Promise.allSettled(candidateBases.map((base) => (
+      universe.perpsByBase.has(base) ? fetchPerpL2Book(base) : Promise.resolve(null)
+    ))),
   ]);
 
+  const quotesReadyAtMs = Date.now();
   const assets = [];
   for (let idx = 0; idx < candidateBases.length; idx += 1) {
     const base = candidateBases[idx];
     const spotInst = universe.spotsByBase.get(base) ?? null;
     const perpInst = universe.perpsByBase.get(base) ?? null;
-    const hlCtx = hlMap.get(base) ?? null;
-    const spotQuote = krakenMap.get(base) ?? null;
+    const rawHlCtx = hlMap.get(base) ?? null;
+    const spotQuoteRaw = krakenMap.get(base) ?? null;
+    const spotQuote = spotQuoteRaw ? { ...spotQuoteRaw, quotedAtMs: quotesReadyAtMs } : null;
+    const l2Res = l2Settled[idx];
+    const l2Book = l2Res.status === 'fulfilled' ? l2Res.value : null;
+    const hlCtx = rawHlCtx
+      ? {
+          ...rawHlCtx,
+          bid: l2Book?.bid ?? rawHlCtx.bid,
+          ask: l2Book?.ask ?? rawHlCtx.ask,
+          midPx: l2Book?.mid ?? rawHlCtx.midPx,
+          spreadBps: l2Book?.spreadBps ?? rawHlCtx.spreadBps,
+          l2Book,
+          quotedAtMs: quotesReadyAtMs,
+          fundingTimestampMs: quotesReadyAtMs,
+          oracleTimestampMs: quotesReadyAtMs,
+        }
+      : null;
     const c15Res = candle15mSettled[idx];
     const c1hRes = candle1hSettled[idx];
 

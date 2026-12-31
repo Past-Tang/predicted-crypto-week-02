@@ -2,33 +2,39 @@
 [![rank](https://make.fun/badge/predicted-crypto-week-02/Past-Tang/predicted-crypto-week-02/rank.svg)](https://make.fun/bounty/predicted-crypto-week-02/leaderboard?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
 [![reward](https://make.fun/badge/predicted-crypto-week-02/Past-Tang/predicted-crypto-week-02/reward.svg)](https://make.fun/bounty/predicted-crypto-week-02?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
 
-# Helios Spot-Perp Quant — v3.0 (`predicted-crypto-week-02`)
+# Helios Spot-Perp Quant — v4.0 (`predicted-crypto-week-02`)
 
-High-conviction multi-timeframe crypto breakout and Spot-vs-Perp carry execution engine for **predicted.gg**, calibrated to target **`MPPM(gamma=10) >= 4.0+`** (365 UTC calendar-day periods/year) while keeping liquidation probability strictly zero.
+Fill-reconciled, L2-depth-aware multi-timeframe crypto breakout engine with a **Continuous Profit Trail & Two-Wave Banked-Floor State Machine** for **predicted.gg**, engineered to maximize 8-split annualized **`MPPM(gamma=10)`** (365 UTC calendar-day periods/year) while keeping `liquidations === 0`.
 
 Bound Genesis-clean agent: **`helios-spot-perp-quant`** (*Helios Spot-Perp Quant*), cryptographically bound via resting `$1.00` `BTC-USD` GTC order receipt in [`PREDICTED.json`](./PREDICTED.json).
 
-## v3.0 High-Conviction Architecture
+## v4.0 Architecture, Caps & Execution Safeguards
 
-1. **Multi-Timeframe (`15m` + `1h`) Breakout Sizing (`1.10x–1.55x` Gross Utilization) ([`src/carry-signals.mjs`](./src/carry-signals.mjs), [`src/risk-ratchet.mjs`](./src/risk-ratchet.mjs))**:
-   - Ranks liquid crypto breakouts by volatility-normalized (`ATR(14)`) trend efficiency requiring Kaufman `ER >= 0.36` (`0.20` hold hysteresis) and aligned `15m` + `1h` EMAs.
-   - Scales top trend leaders (both Long & Short) across `0.35x` (`ER >= 0.36`), `0.40x` (`ER >= 0.46`), and `0.45x` (`ER >= 0.56`) equity tiers up to `1.10x–1.55x` total portfolio gross exposure.
-   - Routes at most one Major Long (`<= 0.42x`) to `1x` Spot (`BTC/ETH/SOL/XRP/DOGE-USD` — zero long funding bleed) and routes remaining Major/Alt Longs and all Shorts across liquid `5x` `<BASE>-PERP.HYPERLIQUID` contracts while enforcing `Spot*1.0 + Perp*0.20 <= 0.78x` initial margin (`>= 22%` unencumbered free cash buffer -> `0` liquidations).
-2. **Opportunistic `0.40x–0.60x` Spot+Perp `1:1` High-Funding Carry ([`src/carry-signals.mjs`](./src/carry-signals.mjs))**:
-   - Deploys `0.40x–0.60x` delta-neutral carry (`0.20x–0.30x` Major Spot Long + `1:1` matched Perp Short) when hourly perp funding reaches `>= +0.0030%/hr` (`+26.3% APR`) with combined spread `<= 3.0 bps` **only** when directional breakout slots leave unused buying power (`< 0.90x` directional gross).
-3. **High-Scale Daily Trailing Profit-Lock & Tight Structure Stops ([`src/risk-ratchet.mjs`](./src/risk-ratchet.mjs))**:
-   - **Uncapped Daily Trailing Ratchet**: Arms `+0.85%` (`+$850`) floor only once `dayPeakReturn >= +1.45%` (`+$1,450`); above `+2.00%`, trails continuously uncapped at **`dayPeakReturn - 0.55%`** (`+3.0% -> +2.45%`, `+6.0% -> +5.45%`).
-   - **Disciplined Loss & Runner Controls**: `-1.15%` (`-$1,150`) hard daily split stop, tight `-0.85%` (or `1.6x 15m ATR`) per-position structure stop, `+1.60%` runner high-water-mark profit trail (`peakMove - 0.70%`), `30m` symbol flip-lock cooldown, `7%` anti-churn deadband, and seamless `00:00:00Z` UTC rollover.
-4. **Domain-Aware Buying Power & Adaptive `volume_cap` Slicing ([`src/instruments.mjs`](./src/instruments.mjs), [`src/bot.mjs`](./src/bot.mjs))**:
-   - Reads exact `cash_reserved` and `crypto_perp` domain buying power from `/v1/account`, slices Perps up to `$14,000` and Major Spots up to `$6,500` (`<= touchSizeQty * 0.85`), and automatically retries HTTP `422` `volume_cap` refusals in-cycle at `details.max_qty * 0.88` (`>= $250`, else `90s` cooldown).
-   - Preserves `HOLD_EXISTING` transient blip safety and **triple-lock protection** (`order_id`, `mf1:` prefix, `$1` `BTC-USD` price) for the resting bind order.
-5. **Offline Sandbox Entrypoint ([`main.ts`](./main.ts))**:
-   - Validates `PREDICTED.json` (`<= 16,384` bytes, `handle`, `^mf1:[a-z2-7]{40}$` nonce, resting `BTC-USD` bind order, and Ed25519 receipt signature) and writes byte-identical `MAKEFUN_OUTPUT_DIR/PREDICTED.json`.
+1. **Continuous Profit Trail & Two-Wave Banked-Floor State Machine ([`src/risk-ratchet.mjs`](./src/risk-ratchet.mjs))**:
+   - **Lifecycle**: `READY -> ACTIVE -> FLATTENING -> COOLDOWN -> READY` (at most 2 waves per UTC split) and `FLATTENING -> REST` on hard stop (`-0.90%`), banked-floor breach, split time cutoff, or Wave-2 completion.
+   - **Executable Exit Valuation**: Adjusts venue equity to conservative post-close equity `E_exit` using signed `qty * closeVwap * multiplier` from close-side L2 depth minus incremental taker exit fees.
+   - **Continuous Wave Profit Trail**: Unarmed until `h >= +1.20%` and wave excursion `h - a >= +0.40%`; between `+1.20%` and `+2.40%`, `P(h) = 0.40% + 0.75 * (h - 1.20%)` (continuous `+1.30%` at `+2.40%`); at or above `+2.40%`, trails continuously uncapped at **`P(h) = h - 1.10%`** (`+2.50%` at `+3.60%`, `+4.50%` at `+5.60%`).
+   - **Confirmed-Flat Wave-2 Banking**: Banks Wave 1 **only** from reconciled flat cash (`positions === 0` and `0` working non-bind orders across 2 consecutive snapshots) when flat return `a >= +0.50%`, raising durable floor `F_new = max(F, 0, 0.70*a, a - 0.50%)` and sizing Wave 2 after `>= 15m` cooldown + a newly closed `15m` bar strictly to `W_2 = min(0.35%, 0.50*(a - F_new), a - F_new - 0.10%)`.
+   - **Absolute & Stressed-Stop Loss Caps**:
+     - Wave 1: `<= 1.85x` gross, `<= 1.25x` `|net|`, `<= 0.55x` per base, `<= 0.80x` `BTC+ETH` bucket (no opposite-side credit), `<= 0.25x` Spot cash, `<= 0.62x` initial margin (`Spot*1.0 + Perp*0.20`), and stressed-stop portfolio loss budget `<= E_0 * min(W, r - T)`.
+     - Wave 2: `<= 0.75x` gross, `<= 0.65x` `|net|`, `<= 0.30x` per base, plus the tight `W_2` stressed-stop budget.
+   - ** Deliberate Split & Contest-Close Boundaries**: Blocks Wave-1 entries in the final `30m` of a UTC split (Wave-2 in final `90m`), flattens to cash `5m` before each `00:00Z` UTC split boundary and at `2027-01-04T21:45:00Z` ahead of the `21:54:00Z` race close, and preserves existing split locks across restarts/migrations.
+2. **Closed-Bar Multi-Timeframe Breakouts & Independent Route/Reroute Validation ([`src/carry-signals.mjs`](./src/carry-signals.mjs))**:
+   - Deduplicates and sanitizes **56 closed contiguous `15m` bars** and **36 closed contiguous `1h` bars** (dropping open bars). Requires `ER(16) >= 0.38`, `15m` + real `1h` EMA alignment, and an `8`-bar `0.05 * ATR(14)` price breakout (`<= 0.60 * ATR` chase cap), with no RSI `100`/`0` veto on monotonic breakouts (`0.35x / 0.45x / 0.55x` at `ER >= 0.38 / 0.48 / 0.58`).
+   - Independently validates every Spot (`spread <= 4 bps`) and Perp (`spread <= 6 bps`, `d * funding <= +0.0030%/hr`, `|basis| <= 35 bps`, `d * basis <= 15 bps`, `24h vol >= $1.5M`, all-in round-trip cost `<= 22 bps`) route — **including when a 2nd+ Major Long reroutes from Spot to Perp**.
+   - Hold hysteresis (`ER >= 0.24`) holds existing size only without authorizing additions; structural stops (`clamp(1.25*ATR, 0.50%, 0.90%)`) and `+2.20%` runner trails (`clamp(1.50*ATR, 0.90%, 1.60%)`) tighten monotonically; `20m` same-base cooldown begins after confirmed flat; new unverified carry opens are disabled (`ENABLE_NEW_CARRY = false`).
+3. **Fill-Confirmed Execution, LCM Price Grid & Markless Flatten Guarantee ([`src/instruments.mjs`](./src/instruments.mjs), [`src/bot.mjs`](./src/bot.mjs))**:
+   - Formats limit prices onto the exact LCM intersection of `price_increment` and Hyperliquid `<= 5` sig-fig / integer `>= 10,000` precision, rounding protective bounds inward (`<= $8,000` & `50%` touch on Spot without `< $250` bypass; `<= $20,000` & `25%` L2 depth on Perps; `<= 24%` equity per child).
+   - Separates order acceptance from `filled_qty` (zero-fill acks reserve buying power without faking hedged carry or flat cash), caps `422 volume_cap` retries strictly to `floorToStep(min(originalQty, 0.88 * max_qty))` (never inflating!), replays ambiguous `503`/timeout submits idempotently with the same `client_order_id`, closes markless or discovery-missing positions (`qty !== 0`) via synthetic close metadata, and triple-locks the resting `mf1:` `BTC-USD` `$1` bind order.
+
+## Remaining Gap Risk & Replay Assumptions
+
+Market gaps, venue fill/cancel delays (`250 ms` on crypto), thin L2 books during flash moves, or transient external feed outages can still cause realized exit proceeds to overshoot modeled operating stops. Settled cash while flat is the only banked return. Offline replay tests ([`test/replay.test.mjs`](./test/replay.test.mjs)) stress `1x` and `2x` exit slippage across the 8-split `MPPM(gamma=10)` formula.
 
 ## Usage
 
 ```bash
-# Run unit tests
+# Run unit & 8-split MPPM replay tests
 npm test
 
 # Verify offline sandbox entrypoint determinism

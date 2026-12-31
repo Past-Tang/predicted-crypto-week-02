@@ -1,42 +1,57 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 
-import { ENGINE_BUILD_TAG, validatePredictedPayload } from '../main.ts';
+import { ENGINE_BUILD_TAG, verifyPredictedFileAt } from '../main.ts';
 import {
-  LIQUID_SPOT_BASES,
+  computeBoundedEntryLimitPrice,
   formatLimitPrice,
   normalizeCryptoInstrument,
+  sanitizeClosedCandles,
 } from '../src/instruments.mjs';
 import {
+  ENABLE_NEW_CARRY,
   buildDualSleeveTargets,
-  computeKaufmanER,
-  evaluateCarryOpportunity,
   evaluateDirectionalSignal,
+  validatePerpDirectionalRoute,
 } from '../src/carry-signals.mjs';
 import {
-  MAX_INITIAL_MARGIN_FRAC,
-  MAX_PORTFOLIO_GROSS_FRAC,
-  PERP_INITIAL_MARGIN_RATE,
+  CONTEST_CLOSE_FLATTEN_UTC_MS,
   computeRatchetFloor,
+  computeWave2Parameters,
   createInitialBotState,
   detectDirectionalLegStops,
   enforceExposureCaps,
-  extractDomainBuyingPowers,
   isProtectedBindOrder,
   isSymbolFlipLocked,
-  isSymbolIn422Backoff,
-  recordSymbolFlipLock,
+  loadPersistentState,
   updateUtcSplitRatchet,
 } from '../src/risk-ratchet.mjs';
 import {
+  buildNormalizedPositionsMap,
   capSliceQtyByTouchAndDollarLimit,
   planRebalanceOrders,
   submitOrderWithAdaptiveVolumeCap,
 } from '../src/bot.mjs';
 
-function makeAsset(base, overrides = {}) {
+const NOW_MS = Date.parse('2027-01-01T04:00:00Z');
+
+function buildClosedBars({ count, intervalMs, startPx, stepPerBar, nowMs = NOW_MS }) {
+  // Align last closed bar end strictly <= nowMs
+  const alignedEnd = Math.floor(nowMs / intervalMs) * intervalMs;
+  const firstOpen = alignedEnd - count * intervalMs;
+  return Array.from({ length: count }, (_, idx) => {
+    const o = startPx + idx * stepPerBar;
+    const c = o + stepPerBar;
+    const high = Math.max(o, c) + Math.abs(stepPerBar) * 0.25;
+    const low = Math.min(o, c) - Math.abs(stepPerBar) * 0.25;
+    return { t: firstOpen + idx * intervalMs, o, h: high, l: low, c, v: 2500 };
+  });
+}
+
+function makeV4Asset(base, direction = 1, overrides = {}) {
   const spotInst = normalizeCryptoInstrument({
     symbol: `${base}-USD`,
     asset_class: 'crypto',
@@ -60,33 +75,61 @@ function makeAsset(base, overrides = {}) {
     min_qty: '0.01',
     price_increment: '0.01',
   });
-  // Clean ER = 0.50 uptrend with exact RSI = 75 (<= 80) across 48 15m bars and 24 1h bars
-  const candles = Array.from({ length: 48 }, (_, idx) => {
-    const pull = idx % 2 === 0 ? -0.22 : 0.22;
-    const px = 100 + idx * 0.22 + pull;
-    return { t: idx * 900_000, o: px - 0.1, h: px + 0.25, l: px - 0.25, c: px, v: 1500 };
+  const step15m = direction > 0 ? 0.35 : -0.35;
+  const step1h = direction > 0 ? 1.20 : -1.20;
+  const candles = buildClosedBars({
+    count: 56,
+    intervalMs: 15 * 60 * 1000,
+    startPx: direction > 0 ? 100 : 140,
+    stepPerBar: step15m,
   });
-  const candles1h = Array.from({ length: 24 }, (_, idx) => {
-    const px = 98 + idx * 0.65;
-    return { t: idx * 3_600_000, o: px - 0.2, h: px + 0.4, l: px - 0.3, c: px, v: 6000 };
+  const candles1h = buildClosedBars({
+    count: 36,
+    intervalMs: 60 * 60 * 1000,
+    startPx: direction > 0 ? 80 : 165,
+    stepPerBar: step1h,
   });
+  const lastClose = candles[candles.length - 1].c;
+  const l2Bids = [{ px: lastClose - 0.01, sz: 1200 }, { px: lastClose - 0.03, sz: 2500 }];
+  const l2Asks = [{ px: lastClose + 0.01, sz: 1200 }, { px: lastClose + 0.03, sz: 2500 }];
+
   return {
     base,
     spotInst,
     perpInst,
     spotQuote: spotInst
-      ? { bid: 117.99, ask: 118.01, mid: 118.00, bidSize: 120, askSize: 120, spreadBps: 1.69 }
+      ? {
+          bid: lastClose - 0.01,
+          ask: lastClose + 0.01,
+          mid: lastClose,
+          bidSize: 500,
+          askSize: 500,
+          spreadBps: (0.02 / lastClose) * 10_000,
+          quotedAtMs: NOW_MS,
+        }
       : null,
     perpCtx: {
       base,
-      markPx: 118.06,
-      oraclePx: 118.01,
-      midPx: 118.06,
-      bid: 118.055,
-      ask: 118.065,
-      spreadBps: 0.85,
-      fundingHr: 0.000035,
-      dayNtlVlm: 85_000_000,
+      markPx: lastClose,
+      oraclePx: lastClose,
+      midPx: lastClose,
+      bid: lastClose - 0.01,
+      ask: lastClose + 0.01,
+      spreadBps: (0.02 / lastClose) * 10_000,
+      fundingHr: 0.000010,
+      dayNtlVlm: 95_000_000,
+      quotedAtMs: NOW_MS,
+      fundingTimestampMs: NOW_MS,
+      oracleTimestampMs: NOW_MS,
+      l2Book: {
+        base,
+        bid: lastClose - 0.01,
+        ask: lastClose + 0.01,
+        mid: lastClose,
+        spreadBps: (0.02 / lastClose) * 10_000,
+        bids: l2Bids,
+        asks: l2Asks,
+      },
     },
     candles,
     candles1h,
@@ -94,215 +137,192 @@ function makeAsset(base, overrides = {}) {
   };
 }
 
-test('Liquid Spot filter restricts Spot to 5 deep-liquidity majors while keeping all liquid Hyperliquid Perps', () => {
-  for (const major of ['BTC', 'ETH', 'SOL', 'XRP', 'DOGE']) {
-    assert.equal(LIQUID_SPOT_BASES.has(major), true);
-    const inst = normalizeCryptoInstrument({
-      symbol: `${major}-USD`,
-      asset_class: 'crypto',
-      instrument_type: 'spot',
-      status: 'active',
-      tradable: true,
-      qty_increment: '0.0001',
-      min_qty: '0.001',
-      price_increment: '0.01',
+test('v4.0 Continuous Profit Trail, Wave-2 Banked Floor (+0.7064% -> +0.49448% floor / +0.60044% stop), No Wave 3, & Migration Lock', () => {
+  // 1. Exact continuous profit floor curve P(h)
+  assert.equal(computeRatchetFloor(0.0119, 0), null);
+  assert.equal(computeRatchetFloor(0.0120, 0.0090), null, 'Requires >= +0.40% excursion above wave entry');
+  assert.equal(computeRatchetFloor(0.0120, 0), 0.0040); // +0.40% at +1.20%
+  assert.equal(computeRatchetFloor(0.0240, 0), 0.0130); // +1.30% at +2.40% (100% continuous!)
+  assert.equal(computeRatchetFloor(0.0360, 0), 0.0250); // +2.50% at +3.60%
+  assert.equal(computeRatchetFloor(0.0560, 0), 0.0450); // +4.50% at +5.60%
+
+  // 2. Exact audit Wave-2 derivation at confirmed flat +0.7064%
+  const w2Params = computeWave2Parameters(0.007064, -0.0085);
+  assert.equal(w2Params.eligible, true);
+  assert.equal(w2Params.durableFloorReturn, 0.0049448);
+  assert.equal(w2Params.waveRiskBudget, 0.0010596);
+
+  // 3. Migration of v3.0 2026-12-31 locked state ($100,120.77 open -> $101,578.76 peak -> $100,827.97 locked) stays REST!
+  const tmpDir = mkdtempSync(join(tmpdir(), 'helios-v4-state-'));
+  try {
+    const stateFile = join(tmpDir, 'state.json');
+    writeFileSync(stateFile, JSON.stringify({
+      utcDay: '2026-12-31',
+      dayOpenEquity: 100_120.765123,
+      dayPeakEquity: 101_578.764146,
+      ratchetFloorReturn: 0.0085,
+      dailyLocked: true,
+      dailyLockReason: 'profit_ratchet_lock_0.85pct',
+      windowFills: 173,
+    }));
+    const dec31Afternoon = Date.parse('2026-12-31T17:00:00Z');
+    const migrated = loadPersistentState(stateFile, 100_827.97, dec31Afternoon);
+    const rDec31 = updateUtcSplitRatchet(migrated, 100_827.97, dec31Afternoon, {
+      executableEquity: 100_827.97,
+      hasExposure: false,
+      hasWorkingNonBindOrders: false,
     });
-    assert.ok(inst);
+    assert.equal(rDec31.wavePhase, 'REST');
+    assert.equal(rDec31.shouldFlattenAndRest, true);
+    assert.equal(rDec31.allowNewOpens, false);
+
+    // Corrupt state file freezes in FLATTENING instead of dropping lock
+    writeFileSync(stateFile, '{corrupt json');
+    const corrupt = loadPersistentState(stateFile, 100_827.97, dec31Afternoon);
+    const rCorrupt = updateUtcSplitRatchet(corrupt, 100_827.97, dec31Afternoon);
+    assert.equal(rCorrupt.shouldFlattenAndRest, true);
+    assert.equal(rCorrupt.allowNewOpens, false);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
   }
-  for (const thinAlt of ['AAVE', 'ZEC', 'NEAR', 'HYPE', 'ADA', 'UNI']) {
-    const thinSpot = normalizeCryptoInstrument({
-      symbol: `${thinAlt}-USD`,
-      asset_class: 'crypto',
-      instrument_type: 'spot',
-      status: 'active',
-      tradable: true,
-      qty_increment: '0.0001',
-      min_qty: '0.01',
-      price_increment: '0.01',
-    });
-    assert.equal(thinSpot, null);
-  }
+
+  // 4. Full Two-Wave lifecycle on 2027-01-01 -> Wave 1 -> Confirmed Flat -> 15m Cooldown -> Wave 2 -> REST (no Wave 3)
+  const jan1Start = Date.parse('2027-01-01T01:00:00Z');
+  const st = createInitialBotState(100_000, jan1Start);
+  let r = updateUtcSplitRatchet(st, 100_000, jan1Start, { executableEquity: 100_000, hasExposure: true });
+  assert.equal(r.wavePhase, 'ACTIVE');
+  assert.equal(r.operatingStopReturn, -0.0065);
+
+  // Peak +1.45% -> P(h) = 0.0040 + 0.75*(0.0025) = +0.5875%, T = +0.6875%
+  r = updateUtcSplitRatchet(st, 101_450, jan1Start + 60_000, { executableEquity: 101_450, hasExposure: true });
+  assert.equal(r.shouldFlattenAndRest, false);
+  assert.equal(r.ratchetFloorReturn, 0.005875);
+
+  // Pullback to +0.68% (<= T = +0.6875%) triggers FLATTENING; rebound while still exposed does NOT cancel exit!
+  r = updateUtcSplitRatchet(st, 100_680, jan1Start + 120_000, { executableEquity: 100_680, hasExposure: true });
+  assert.equal(r.wavePhase, 'FLATTENING');
+  r = updateUtcSplitRatchet(st, 101_100, jan1Start + 130_000, { executableEquity: 101_100, hasExposure: true });
+  assert.equal(r.wavePhase, 'FLATTENING', 'Rebound must not clear FLATTENING before flat confirmation');
+
+  // Snapshot 1 flat at +0.7064% ($100,706.40) -> still FLATTENING (requires 2 consecutive flat snapshots)
+  r = updateUtcSplitRatchet(st, 100_706.40, jan1Start + 180_000, {
+    executableEquity: 100_706.40,
+    hasExposure: false,
+    hasWorkingNonBindOrders: false,
+  });
+  assert.equal(r.wavePhase, 'FLATTENING');
+
+  // Snapshot 2 confirmed flat -> banks F_new = +0.49448%, enters COOLDOWN for Wave 2 with T = +0.60044%
+  r = updateUtcSplitRatchet(st, 100_706.40, jan1Start + 200_000, {
+    executableEquity: 100_706.40,
+    hasExposure: false,
+    hasWorkingNonBindOrders: false,
+  });
+  assert.equal(r.waveIndex, 2);
+  assert.equal(r.wavePhase, 'COOLDOWN');
+  assert.equal(r.allowNewOpens, false);
+  assert.equal(st.durableFloorReturn, 0.0049448);
+
+  // After >= 15m and next closed 15m bar -> READY for Wave 2 with operating stop +0.60044%!
+  const afterCooldown = jan1Start + 200_000 + 16 * 60_000;
+  r = updateUtcSplitRatchet(st, 100_706.40, afterCooldown, {
+    executableEquity: 100_706.40,
+    hasExposure: false,
+    hasWorkingNonBindOrders: false,
+  });
+  assert.equal(r.wavePhase, 'READY');
+  assert.equal(r.allowNewOpens, true);
+  assert.equal(r.operatingStopReturn, 0.0060044);
+
+  // Wave 2 takes small trade, hits Wave-2 operating stop at +0.595% -> flattens -> transitions to REST (no Wave 3!)
+  updateUtcSplitRatchet(st, 100_595, afterCooldown + 60_000, { executableEquity: 100_595, hasExposure: true });
+  updateUtcSplitRatchet(st, 100_590, afterCooldown + 90_000, { executableEquity: 100_590, hasExposure: false });
+  r = updateUtcSplitRatchet(st, 100_590, afterCooldown + 100_000, { executableEquity: 100_590, hasExposure: false });
+  assert.equal(r.wavePhase, 'REST');
+  assert.equal(r.dailyLocked, undefined);
+  assert.equal(st.dailyLocked, true);
+
+  // Pre-contest-close guard at 2027-01-04T21:46Z forces REST cash flatten
+  const closeSt = createInitialBotState(105_000, CONTEST_CLOSE_FLATTEN_UTC_MS - 600_000);
+  const rClose = updateUtcSplitRatchet(closeSt, 105_000, CONTEST_CLOSE_FLATTEN_UTC_MS + 60_000);
+  assert.equal(rClose.wavePhase, 'REST');
+  assert.equal(rClose.shouldFlattenAndRest, true);
 });
 
-test('v3.0 Conviction Sizing: 0.35x-0.45x per ER >= 0.36 leader (1.10x-1.55x gross, <= 0.78x initial margin)', () => {
-  const btc = makeAsset('BTC');
-  const eth = makeAsset('ETH');
-  const sol = makeAsset('SOL');
-  const near = makeAsset('NEAR');
-  assert.ok(computeKaufmanER(btc.candles.map((c) => c.c), 16) >= 0.36);
+test('v4.0 Signal Hygiene: Closed Bars Only, Monotonic RSI 100/0 Breakouts, Reroute Validation, & Disabled New Carry', () => {
+  assert.equal(ENABLE_NEW_CARRY, false);
 
-  const dual = buildDualSleeveTargets({
-    assets: [btc, eth, sol, near],
-    positionsBySymbol: new Map(),
-    equity: 100_000,
-  });
+  // 1. sanitizeClosedCandles drops open unclosed bar and non-contiguous gap prefix
+  const interval15m = 15 * 60 * 1000;
+  const rawBars = [
+    { t: NOW_MS - 5 * interval15m, o: 100, h: 101, l: 99, c: 100.5, v: 10 }, // gap after this bar!
+    { t: NOW_MS - 3 * interval15m, o: 101, h: 102, l: 100, c: 101.5, v: 10 },
+    { t: NOW_MS - 2 * interval15m, o: 101.5, h: 103, l: 101, c: 102.5, v: 10 },
+    { t: NOW_MS - 1 * interval15m, o: 102.5, h: 104, l: 102, c: 103.5, v: 10 },
+    { t: NOW_MS - 60_000, o: 103.5, h: 105, l: 103, c: 104.5, v: 10 }, // OPEN BAR (t + 15m > NOW_MS) -> dropped!
+  ];
+  const cleanBars = sanitizeClosedCandles(rawBars, interval15m, NOW_MS);
+  assert.equal(cleanBars.length, 3);
+  assert.equal(cleanBars[cleanBars.length - 1].c, 103.5);
 
-  // 4 top trend leaders deployed; at most 1 Major Long uses 1x Spot, remaining Majors & Alts use 5x Hyperliquid Perps!
-  assert.equal(dual.diagnostics.directional.length, 4);
-  const spotTargets = [...dual.targets.values()].filter((t) => t.instrument.instrumentType === 'spot');
-  const perpTargets = [...dual.targets.values()].filter((t) => t.instrument.instrumentType === 'perp');
-  assert.equal(spotTargets.length, 1, 'At most 1 Major Long uses 1x Spot cash_reserved so Perp margin stays ample');
-  assert.equal(perpTargets.length, 3);
+  // 2. Pure monotonic uptrend (RSI = 100, ER = 1.0) and monotonic downtrend (RSI = 0, ER = 1.0) BOTH PASS!
+  const bullBtc = makeV4Asset('BTC', 1);
+  const longSig = evaluateDirectionalSignal(bullBtc, 0, { nowMs: NOW_MS });
+  assert.equal(longSig.action, 'LONG');
+  assert.equal(longSig.rsi, 100);
+  assert.equal(longSig.legFrac, 0.55);
+  assert.equal(longSig.targetInstrument.symbol, 'BTC-USD');
 
-  const capped = enforceExposureCaps(dual.targets, dual.holdExistingSymbols, new Map(), 100_000);
-  let totalGross = 0;
-  let totalInitialMargin = 0;
-  for (const item of capped.values()) {
-    const absN = Math.abs(item.targetNotional);
-    totalGross += absN;
-    totalInitialMargin += item.instrument.instrumentType === 'spot' ? absN : absN * PERP_INITIAL_MARGIN_RATE;
-  }
-  assert.ok(totalGross >= 110_000 && totalGross <= 100_000 * MAX_PORTFOLIO_GROSS_FRAC + 1);
-  assert.ok(totalInitialMargin <= 100_000 * MAX_INITIAL_MARGIN_FRAC + 1);
-  // Because directional gross >= 0.90x, opportunistic carry stays 0
-  assert.equal(dual.diagnostics.carryPairs.length, 0);
-});
-
-test('v3.0 Opportunistic 0.40x-0.60x Spot+Perp Carry activates ONLY when directional breakouts leave unused buying power', () => {
-  // Choppy flat candles -> ER < 0.36 -> 0 directional breakouts -> 0.50x (0.25x Spot + 0.25x Perp) carry activates!
-  const choppyCandles = Array.from({ length: 48 }, (_, i) => {
-    const px = 118 + (i % 2 === 0 ? 0.4 : -0.4);
-    return { t: i * 900_000, o: px, h: px + 0.5, l: px - 0.5, c: px, v: 1000 };
-  });
-  const sol = makeAsset('SOL', { candles: choppyCandles });
-  assert.equal(evaluateCarryOpportunity(sol, false).eligible, true);
-
-  const dual = buildDualSleeveTargets({
-    assets: [sol],
-    positionsBySymbol: new Map(),
-    equity: 100_000,
-  });
-  assert.equal(dual.diagnostics.directional.length, 0);
-  assert.equal(dual.diagnostics.carryPairs.length, 1);
-  assert.equal(dual.targets.get('SOL-USD').targetNotional, 25_000); // 0.25x Spot + 0.25x Perp = 0.50x carry gross
-  assert.equal(dual.targets.get('SOL-PERP.HYPERLIQUID').targetNotional, 0); // 0 until Spot fills 1:1!
-});
-
-test('v3.0 Bearish Shorts, 7% Anti-Churn Deadband, -0.85% / Runner Trail Per-Position Stops, and 30m Flip-Lock', () => {
-  const downCandles = Array.from({ length: 48 }, (_, idx) => {
-    const zig = idx % 2 === 0 ? 0.22 : -0.22;
-    const basePx = 120 - idx * 0.22 + zig;
-    return { t: idx * 900_000, o: basePx + 0.1, h: basePx + 0.25, l: basePx - 0.25, c: basePx, v: 1200 };
-  });
-  const down1h = Array.from({ length: 24 }, (_, idx) => {
-    const px = 122 - idx * 0.65;
-    return { t: idx * 3_600_000, o: px + 0.2, h: px + 0.3, l: px - 0.4, c: px, v: 5000 };
-  });
-  const bearishZec = makeAsset('ZEC', {
-    candles: downCandles,
-    candles1h: down1h,
-    perpCtx: {
-      base: 'ZEC',
-      markPx: 800,
-      oraclePx: 800,
-      midPx: 800,
-      bid: 799.8,
-      ask: 800.2,
-      spreadBps: 5.0,
-      fundingHr: 0.0000125,
-      dayNtlVlm: 35_000_000,
-    },
-  });
-  const shortSig = evaluateDirectionalSignal(bearishZec, 0);
+  const bearNear = makeV4Asset('NEAR', -1);
+  const shortSig = evaluateDirectionalSignal(bearNear, 0, { nowMs: NOW_MS });
   assert.equal(shortSig.action, 'SHORT');
-  assert.equal(shortSig.targetInstrument.symbol, 'ZEC-PERP.HYPERLIQUID');
-  assert.ok(shortSig.legFrac >= 0.35);
+  assert.equal(shortSig.legFrac, 0.55);
+  assert.equal(shortSig.targetInstrument.symbol, 'NEAR-PERP.HYPERLIQUID');
 
-  // Tight -0.85% structure stop + +1.60% runner trailing stop
-  const st = createInitialBotState(100_000, 5_000_000);
-  const stoppedHard = detectDirectionalLegStops(
-    new Map([
-      ['NEAR-PERP.HYPERLIQUID', { symbol: 'NEAR-PERP.HYPERLIQUID', qty: 10_000, avgCost: 2.00, markPrice: 1.982, notional: 19_820 }],
-    ]),
-    new Set(),
-    st,
-    5_000_000,
-  );
-  assert.equal(stoppedHard.has('NEAR-PERP.HYPERLIQUID'), true, '-0.90% adverse move must trigger -0.85% per-leg stop');
-  assert.equal(isSymbolFlipLocked(st, 'NEAR-PERP.HYPERLIQUID', 5_000_000 + 15 * 60_000), true);
+  // 3. Missing 1h bars block fresh opens (FLAT) while holding existing positions without adding (HOLD_EXISTING)
+  const noHourly = makeV4Asset('ETH', 1, { candles1h: [] });
+  assert.equal(evaluateDirectionalSignal(noHourly, 0, { nowMs: NOW_MS }).action, 'FLAT');
+  assert.equal(evaluateDirectionalSignal(noHourly, 1, { nowMs: NOW_MS }).action, 'HOLD_EXISTING');
 
-  // Runner trail: reaches +2.20% unrealized gain, then pulls back to +1.40% (<= 2.20% - 0.70% = +1.50%) -> locks profit!
-  detectDirectionalLegStops(
-    new Map([['AAVE-PERP.HYPERLIQUID', { symbol: 'AAVE-PERP.HYPERLIQUID', qty: 400, avgCost: 100, markPrice: 102.2, notional: 40_880 }]]),
-    new Set(),
-    st,
-    6_000_000,
-  );
-  const runnerLocked = detectDirectionalLegStops(
-    new Map([['AAVE-PERP.HYPERLIQUID', { symbol: 'AAVE-PERP.HYPERLIQUID', qty: 400, avgCost: 100, markPrice: 101.4, notional: 40_560 }]]),
-    new Set(),
-    st,
-    6_060_000,
-  );
-  assert.equal(runnerLocked.has('AAVE-PERP.HYPERLIQUID'), true);
-});
+  // 4. Spot-to-Perp Reroute Validation: ETH is 2nd Major Long after BTC takes the single Spot slot.
+  //    When ETH-PERP has a wide 33.9 bps spread or high +0.0045%/hr funding, reroute MUST BE REJECTED!
+  const badPerpEth = makeV4Asset('ETH', 1);
+  badPerpEth.perpCtx = {
+    ...badPerpEth.perpCtx,
+    bid: badPerpEth.spotQuote.mid * (1 - 0.0017),
+    ask: badPerpEth.spotQuote.mid * (1 + 0.0017),
+    spreadBps: 33.9,
+    fundingHr: 0.000045,
+    l2Book: null,
+  };
+  assert.equal(validatePerpDirectionalRoute(badPerpEth, 1, NOW_MS).ok, false);
 
-test('v3.0 High-Scale Daily Trailing Ratchet (+1.45% -> +0.85%, >= +2.00% trails -0.55%, -1.15% stop, NO +0.08% halt)', () => {
-  // No premature +0.08% micro-halt below +1.45%!
-  assert.equal(computeRatchetFloor(0.0020), null);
-  assert.equal(computeRatchetFloor(0.0144), null);
-  assert.equal(computeRatchetFloor(0.0145), 0.0085); // +1.45% -> +0.85%
-  assert.equal(computeRatchetFloor(0.0199), 0.0085);
-  assert.equal(computeRatchetFloor(0.0200), 0.0145); // +2.00% -> +1.45%
-  assert.equal(computeRatchetFloor(0.0300), 0.0245); // +3.00% -> +2.45%
-  assert.equal(computeRatchetFloor(0.0600), 0.0545); // +6.00% -> +5.45%
-
-  const dayStart = Date.parse('2026-12-31T00:00:05Z');
-  const state = createInitialBotState(100_000, dayStart);
-  // Simulate upgrading from a legacy v2.1 state that had locked at +0.08% on a +0.20% peak: v3.0 auto-clears it!
-  state.dayPeakEquity = 100_200;
-  state.ratchetFloorReturn = 0.0008;
-  state.dailyLocked = true;
-  state.dailyLockReason = 'profit_ratchet_lock_0.08pct';
-
-  let r = updateUtcSplitRatchet(state, 100_120, dayStart + 30_000);
-  assert.equal(r.shouldFlattenAndRest, false, 'v3.0 must clear legacy < +1.45% micro-locks and keep compounding');
-  assert.equal(r.ratchetFloorReturn, null);
-
-  // Surge to +3.00% ($103,000) -> trails uncapped at +2.45% ($102,450)
-  r = updateUtcSplitRatchet(state, 103_000, dayStart + 120_000);
-  assert.equal(r.shouldFlattenAndRest, false);
-  assert.equal(r.ratchetFloorReturn, 0.0245);
-
-  // Pullback to +2.40% ($102,400) locks +$2,400+ daily gain!
-  r = updateUtcSplitRatchet(state, 102_400, dayStart + 180_000);
-  assert.equal(r.shouldFlattenAndRest, true);
-
-  // Seamless 00:00Z rollover next day + -1.15% hard daily stop check
-  const nextDay = Date.parse('2027-01-01T00:00:00Z');
-  r = updateUtcSplitRatchet(state, 102_400, nextDay);
-  assert.equal(r.shouldFlattenAndRest, false);
-  r = updateUtcSplitRatchet(state, 102_400 * (1 - 0.0116), nextDay + 180_000);
-  assert.equal(r.shouldFlattenAndRest, true);
-  assert.match(r.reason, /hard_daily_stop/);
-});
-
-test('Domain Buying Power, Perp ($14k) vs Spot ($6.5k) Slicing, HTTP 422 max_qty*0.88 Retry, and PREDICTED.json v3.0', async () => {
-  assert.equal(ENGINE_BUILD_TAG, 'helios-spot-perp-quant/v3.0');
-  const predictedBytes = readFileSync(resolve('PREDICTED.json'));
-  const parsed = validatePredictedPayload(predictedBytes);
-  assert.equal(parsed.handle, 'helios-spot-perp-quant');
-
-  const bp = extractDomainBuyingPowers({
-    domains: [
-      { domain: 'cash_reserved', buying_power: '52400.50' },
-      { domain: 'crypto_perp', buying_power: '262002.50' },
-    ],
-  }, 100_000, 70_000);
-  assert.equal(bp.spotBuyingPower, 52400.5);
-  assert.equal(bp.perpBuyingPower, 262002.5);
-
-  const ethSpot = normalizeCryptoInstrument({
-    symbol: 'ETH-USD',
-    asset_class: 'crypto',
-    instrument_type: 'spot',
-    status: 'active',
-    tradable: true,
-    qty_increment: '0.0001',
-    min_qty: '0.002',
-    price_increment: '0.01',
+  const dualRejectedReroute = buildDualSleeveTargets({
+    assets: [bullBtc, badPerpEth],
+    positionsBySymbol: new Map(),
+    equity: 100_000,
+    config: { nowMs: NOW_MS },
   });
-  const solPerp = normalizeCryptoInstrument({
+  assert.equal(dualRejectedReroute.targets.has('BTC-USD'), true);
+  assert.equal(dualRejectedReroute.targets.has('ETH-PERP.HYPERLIQUID'), false, '33.9 bps Perp reroute must be rejected');
+  assert.equal(dualRejectedReroute.targets.has('ETH-USD'), false);
+
+  // When SOL-PERP has tight 1.5 bps spread & +0.0010%/hr funding, reroute succeeds cleanly!
+  const goodRerouteSol = makeV4Asset('SOL', 1);
+  const dualValidReroute = buildDualSleeveTargets({
+    assets: [bullBtc, goodRerouteSol],
+    positionsBySymbol: new Map(),
+    equity: 100_000,
+    config: { nowMs: NOW_MS },
+  });
+  assert.equal(dualValidReroute.targets.has('BTC-USD'), true);
+  assert.equal(dualValidReroute.targets.has('SOL-PERP.HYPERLIQUID'), true);
+  assert.equal(dualValidReroute.diagnostics.carryPairs.length, 0);
+});
+
+test('v4.0 LCM Tick-Grid & Precision Formatting + Thin-Touch Skip (No <$250 Bypass) + Stale Quote Rejection', () => {
+  // Instrument where price_increment = 0.0025 and 5-sig-fig step at ~59.5 is 0.001 -> LCM grid = 0.005!
+  const customPerp = normalizeCryptoInstrument({
     symbol: 'SOL-PERP.HYPERLIQUID',
     asset_class: 'crypto',
     instrument_type: 'perp',
@@ -311,38 +331,32 @@ test('Domain Buying Power, Perp ($14k) vs Spot ($6.5k) Slicing, HTTP 422 max_qty
     shortable: true,
     qty_increment: '0.01',
     min_qty: '0.01',
-    price_increment: '0.0001',
+    price_increment: '0.0025',
   });
+  const buyCapPx = formatLimitPrice(59.5089, customPerp, 'buy', 'protective');
+  assert.equal(buyCapPx, '59.505', 'Buy cap must floor onto LCM(0.0025, 0.001)=0.005 grid with <= 5 sig figs');
+  assert.ok(Math.abs(Math.round(Number(buyCapPx) / 0.0025) - Number(buyCapPx) / 0.0025) < 1e-9);
 
-  // Perp slices up to $14,000 ($14,000 / $100 = 140 SOL)
-  assert.equal(capSliceQtyByTouchAndDollarLimit(40_000, { instrument: solPerp, refPrice: 100 }, 'buy'), '140');
-  // Spot respects touchSize * 0.85 (1.0 ETH * 0.85 = 0.85 ETH)
-  assert.equal(capSliceQtyByTouchAndDollarLimit(35_000, { instrument: ethSpot, refPrice: 1570, askSize: 1.0 }, 'buy'), '0.85');
+  const sellFloorPx = formatLimitPrice(59.5011, customPerp, 'sell', 'protective');
+  assert.equal(sellFloorPx, '59.505', 'Sell floor must ceil onto LCM(0.0025, 0.001)=0.005 grid');
 
-  // HTTP 422 volume_cap retry + 90s backoff + triple-lock bind protection
-  const st = createInitialBotState(100_000, 2_000_000);
-  let calls = 0;
-  const retryRes = await submitOrderWithAdaptiveVolumeCap({
-    planned: { kind: 'open', symbol: 'ETH-USD', instrument: ethSpot, side: 'buy', type: 'limit', qty: '3.5', limitPrice: '1572', refPrice: 1570 },
-    state: st,
-    commit8: 'deadbeef',
-    postOrderFn: async (payload) => {
-      calls += 1;
-      if (calls === 1) {
-        const err = new Error('HTTP 422 volume_cap');
-        err.status = 422;
-        err.details = { reason: 'volume_cap', max_qty: '1.00' };
-        throw err;
-      }
-      return { order: { id: 'ord_ok', qty: payload.qty, status: 'accepted' }, receipt: { order_id: 'ord_ok' } };
-    },
-    nowMs: 2_000_000,
-  });
-  assert.equal(retryRes.ok, true);
-  assert.equal(retryRes.acceptedQty, 0.88);
-  assert.equal(isSymbolIn422Backoff(st, 'ETH-USD', 2_001_000), false);
+  // Thin Spot touch: 1 unit at $120 ($120 * 50% = $60 < $250) MUST return null (never bypass to 10 units!)
+  const solSpot = makeV4Asset('SOL', 1).spotInst;
+  const thinQty = capSliceQtyByTouchAndDollarLimit(5_000, {
+    instrument: solSpot,
+    refPrice: 120,
+    askSize: 1.0,
+  }, 'buy', 100_000);
+  assert.equal(thinQty, null, 'Depth-capped Spot slice below $250 must skip, never bypass touch cap');
 
-  const btcPerp = normalizeCryptoInstrument({
+  // Stale quote (> 2s old) rejected on fresh entry
+  const staleSol = makeV4Asset('SOL', 1);
+  staleSol.perpCtx.quotedAtMs = NOW_MS - 5_000;
+  staleSol.spotQuote.quotedAtMs = NOW_MS - 5_000;
+  assert.equal(evaluateDirectionalSignal(staleSol, 0, { nowMs: NOW_MS }).action, 'FLAT');
+
+  // Bounded crossing limit returns null if legal grid price cannot cross touch
+  const tightStepPerp = normalizeCryptoInstrument({
     symbol: 'BTC-PERP.HYPERLIQUID',
     asset_class: 'crypto',
     instrument_type: 'perp',
@@ -351,9 +365,185 @@ test('Domain Buying Power, Perp ($14k) vs Spot ($6.5k) Slicing, HTTP 422 max_qty
     shortable: true,
     qty_increment: '0.00001',
     min_qty: '0.00001',
-    price_increment: '0.1',
+    price_increment: '50', // huge $50 tick > 6 bps collar at $50,000 -> cannot cross $50,010 ask without violating collar!
   });
-  assert.equal(formatLimitPrice(49985.44, btcPerp, 'buy'), '49986');
-  const bindInfo = { orderId: parsed.receipt.order_id, clientOrderId: parsed.order.client_order_id };
-  assert.equal(isProtectedBindOrder({ id: parsed.receipt.order_id, symbol: 'BTC-USD', side: 'buy' }, bindInfo), true);
+  assert.equal(
+    computeBoundedEntryLimitPrice({ side: 'buy', bid: 50_000, ask: 50_010, mid: 50_005, instrument: tightStepPerp }),
+    null,
+  );
+});
+
+test('v4.0 Execution Bugfixes: Smaller-Only 422 Retry, 0-Fill Ack Accounting, Idempotent Replay, & Markless Short Flatten', async () => {
+  const solPerp = makeV4Asset('SOL', 1).perpInst;
+  const st = createInitialBotState(100_000, NOW_MS);
+
+  // 1. Smaller-only 422 volume_cap retry: requested 10 units, venue returns max_qty = 100 -> retry MUST NOT exceed 10!
+  const seenQtys = [];
+  const resOversizedCap = await submitOrderWithAdaptiveVolumeCap({
+    planned: {
+      kind: 'open',
+      symbol: 'SOL-PERP.HYPERLIQUID',
+      instrument: solPerp,
+      side: 'buy',
+      type: 'limit',
+      qty: '10',
+      limitPrice: '120',
+      refPrice: 120,
+    },
+    state: st,
+    commit8: 'deadbeef',
+    postOrderFn: async (payload) => {
+      seenQtys.push(Number(payload.qty));
+      if (seenQtys.length === 1) {
+        const err = new Error('HTTP 422 volume_cap');
+        err.status = 422;
+        err.details = { reason: 'volume_cap', max_qty: '100' };
+        throw err;
+      }
+      return { order: { id: 'ord_1', qty: payload.qty, filled_qty: '0', status: 'accepted' }, receipt: { order_id: 'ord_1' } };
+    },
+    nowMs: NOW_MS,
+  });
+  assert.equal(resOversizedCap.ok, true);
+  assert.deepEqual(seenQtys, [10, 10], '422 retry must never inflate 10 units to 88 when max_qty=100');
+  // Accepted with filled_qty='0' reports filledQty === 0 and tracks pending order!
+  assert.equal(resOversizedCap.filledQty, 0);
+  assert.equal(resOversizedCap.isTerminal, false);
+  assert.ok(st.pendingOrders['SOL-PERP.HYPERLIQUID']);
+
+  // Smaller max_qty = 6 downsizes to floorToStep(6 * 0.88) = 5.28
+  let callCount2 = 0;
+  const resSmaller = await submitOrderWithAdaptiveVolumeCap({
+    planned: {
+      kind: 'open',
+      symbol: 'SOL-PERP.HYPERLIQUID',
+      instrument: solPerp,
+      side: 'buy',
+      type: 'limit',
+      qty: '10',
+      limitPrice: '120',
+      refPrice: 120,
+    },
+    state: st,
+    commit8: 'deadbeef',
+    postOrderFn: async (payload) => {
+      callCount2 += 1;
+      if (callCount2 === 1) {
+        const err = new Error('HTTP 422 volume_cap');
+        err.status = 422;
+        err.details = { reason: 'volume_cap', max_qty: '6' };
+        throw err;
+      }
+      return { order: { id: 'ord_2', qty: payload.qty, filled_qty: payload.qty, status: 'filled' }, receipt: { order_id: 'ord_2' } };
+    },
+    nowMs: NOW_MS,
+  });
+  assert.equal(resSmaller.filledQty, 5.28);
+  assert.equal(resSmaller.isTerminal, true);
+
+  // 2. Ambiguous network / 503 error replays with IDENTICAL client_order_id (idempotency!)
+  const seenIds = [];
+  await submitOrderWithAdaptiveVolumeCap({
+    planned: {
+      kind: 'open',
+      symbol: 'SOL-PERP.HYPERLIQUID',
+      instrument: solPerp,
+      side: 'buy',
+      type: 'limit',
+      qty: '5',
+      limitPrice: '120',
+      refPrice: 120,
+    },
+    state: st,
+    commit8: 'deadbeef',
+    postOrderFn: async (payload) => {
+      seenIds.push(payload.client_order_id);
+      if (seenIds.length === 1) {
+        const err = new Error('HTTP 503 signing_unavailable');
+        err.status = 503;
+        throw err;
+      }
+      return { order: { id: 'ord_3', qty: payload.qty, filled_qty: payload.qty, status: 'filled' }, receipt: { order_id: 'ord_3' } };
+    },
+    nowMs: NOW_MS,
+  });
+  assert.equal(seenIds.length, 2);
+  assert.equal(seenIds[0], seenIds[1], 'Ambiguous 503 retry must reuse identical client_order_id');
+
+  // 3. Markless Held Short Missing from Discovery MUST still flatten 100% with exact buy market order!
+  const emptyUniverse = new Map();
+  const rawMarklessPositions = [
+    {
+      symbol: 'MYSTERY-PERP.HYPERLIQUID',
+      asset_class: 'crypto',
+      instrument_type: 'perp',
+      qty: '-42.75',
+      avg_cost: '15.20',
+      // mark_price & market_value deliberately absent, and symbol absent from discovery!
+    },
+  ];
+  const normPositions = buildNormalizedPositionsMap(rawMarklessPositions, emptyUniverse, new Map());
+  const mysteryPos = normPositions.get('MYSTERY-PERP.HYPERLIQUID');
+  assert.ok(mysteryPos);
+  assert.ok(mysteryPos.notional < 0, 'Short position notional must strictly carry negative sign');
+
+  const flattenPlan = planRebalanceOrders({
+    cappedTargets: new Map(),
+    holdExistingSymbols: new Set(),
+    positionsBySymbol: normPositions,
+    universeBySymbol: emptyUniverse,
+    equity: 100_000,
+    state: st,
+    isFlattenOnly: true,
+    allowNewOpens: false,
+    isEmergencyStopFlatten: true,
+    nowMs: NOW_MS,
+  });
+  assert.equal(flattenPlan.closeOrders.length, 1);
+  assert.equal(flattenPlan.closeOrders[0].symbol, 'MYSTERY-PERP.HYPERLIQUID');
+  assert.equal(flattenPlan.closeOrders[0].side, 'buy');
+  assert.equal(flattenPlan.closeOrders[0].type, 'market');
+  assert.equal(flattenPlan.closeOrders[0].qty, '42.75');
+});
+
+test('v4.0 Stressed-Stop Loss Budget, Same-Base Confirmed-Flat Cooldown, & PREDICTED.json Integrity', () => {
+  assert.equal(ENGINE_BUILD_TAG, 'helios-spot-perp-quant/v4.0');
+  const bindDoc = verifyPredictedFileAt(resolve('.'));
+  assert.equal(bindDoc.handle, 'helios-spot-perp-quant');
+  const bindInfo = { orderId: bindDoc.receipt.order_id, clientOrderId: bindDoc.order.client_order_id };
+  assert.equal(isProtectedBindOrder({ id: bindDoc.receipt.order_id, symbol: 'BTC-USD', side: 'buy' }, bindInfo), true);
+  assert.equal(isProtectedBindOrder({ id: 'ord_race', client_order_id: 'mf1.deadbeef.9', symbol: 'BTC-USD', side: 'buy', limit_price: '49000' }, bindInfo), false);
+
+  // Stressed-stop loss budget scales 4 simultaneous positions so total stressed stop loss <= remainingLossBudgetDollars
+  const a1 = makeV4Asset('BTC', 1);
+  const a2 = makeV4Asset('SOL', 1);
+  const a3 = makeV4Asset('NEAR', -1); // opposite side receives ZERO diversification credit in stressed loss budget!
+  const dual = buildDualSleeveTargets({
+    assets: [a1, a2, a3],
+    positionsBySymbol: new Map(),
+    equity: 100_000,
+    config: { nowMs: NOW_MS },
+  });
+  const tightBudgetCapped = enforceExposureCaps(dual.targets, new Set(), new Map(), 100_000, {
+    waveIndex: 2,
+    remainingLossBudgetDollars: 106, // ~$106 worked Wave-2 budget -> ~0.13x-0.16x gross!
+  });
+  let wave2Gross = 0;
+  for (const item of tightBudgetCapped.values()) wave2Gross += Math.abs(item.targetNotional);
+  assert.ok(wave2Gross > 5_000 && wave2Gross <= 20_000, `Expected tight Wave-2 gross ~13-16k, got ${wave2Gross}`);
+
+  // Same-base cooldown starts AFTER confirmed flat, blocking both Spot and Perp on that base for 20m
+  const st = createInitialBotState(100_000, NOW_MS);
+  const openMap = new Map([
+    ['SOL-PERP.HYPERLIQUID', { symbol: 'SOL-PERP.HYPERLIQUID', qty: 100, avgCost: 120, markPrice: 118.5, executablePrice: 118.5, notional: 11_850 }],
+  ]);
+  const stopped = detectDirectionalLegStops(openMap, new Set(), st, NOW_MS, new Map([['SOL-PERP.HYPERLIQUID', 0.005]]));
+  assert.equal(stopped.has('SOL-PERP.HYPERLIQUID'), true);
+  // While still open (not yet confirmed flat), flip-lock hasn't started ticking down yet
+  assert.equal(isSymbolFlipLocked(st, 'SOL-PERP.HYPERLIQUID', NOW_MS + 1000), false);
+  // Once position disappears (confirmed flat), 20m base cooldown activates across BOTH SOL-PERP and SOL-USD!
+  detectDirectionalLegStops(new Map(), new Set(), st, NOW_MS + 5_000);
+  assert.equal(isSymbolFlipLocked(st, 'SOL-PERP.HYPERLIQUID', NOW_MS + 10 * 60_000), true);
+  assert.equal(isSymbolFlipLocked(st, 'SOL-USD', NOW_MS + 10 * 60_000), true);
+  assert.equal(isSymbolFlipLocked(st, 'SOL-PERP.HYPERLIQUID', NOW_MS + 21 * 60_000), false);
 });

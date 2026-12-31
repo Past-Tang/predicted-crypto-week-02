@@ -9,7 +9,7 @@
     "sandbox": "node main.ts",
     "dry-run": "node src/bot.mjs --dry-run",
     "start": "node src/bot.mjs",
-    "test": "node --test test/bot.test.mjs"
+    "test": "node --test test/bot.test.mjs test/replay.test.mjs"
   },
   "engines": {
     "node": ">=22.18.0"

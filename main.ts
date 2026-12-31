@@ -12,7 +12,7 @@ const BIND_NONCE_RE = /^mf1:[a-z2-7]{40}$/;
 const HANDLE_RE = /^[a-z0-9][a-z0-9-]{1,62}$/;
 const AGENT_ID_RE = /^agt_[a-z0-9]{16,40}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
-export const ENGINE_BUILD_TAG = 'helios-spot-perp-quant/v3.0';
+export const ENGINE_BUILD_TAG = 'helios-spot-perp-quant/v4.0';
 
 interface BindOrder {
   id: string;
@@ -106,6 +106,11 @@ export function validatePredictedPayload(rawBytes: Buffer): PredictedBindFile {
     throw new Error('Receipt Ed25519 signature is missing or truncated');
   }
   return parsed;
+}
+
+export function verifyPredictedFileAt(botDir: string): PredictedBindFile {
+  const rawBytes = readFileSync(join(resolve(botDir), 'PREDICTED.json'));
+  return validatePredictedPayload(rawBytes);
 }
 
 export function runSandboxCopy(): void {
