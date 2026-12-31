@@ -12,6 +12,7 @@ const STABLE_OR_SYNTHETIC_SKIP = new Set(['EURC', 'USDT', 'USDC']);
 // Restrict active Spot trading strictly to deep-liquidity majors to avoid 1m volume_cap bottlenecks;
 // altcoin trends route via liquid <BASE>-PERP.HYPERLIQUID perpetuals instead.
 export const LIQUID_SPOT_BASES = new Set(['BTC', 'ETH', 'SOL', 'XRP', 'DOGE']);
+export const MIN_PERP_DAY_VOLUME_USD = 1_500_000; // minimum 24h Hyperliquid notional volume for conviction perp sizing
 
 let cachedKrakenUsdPairs = null;
 let cachedKrakenPairsAt = 0;
@@ -311,8 +312,9 @@ export function extractHyperliquidContexts(payload) {
   return out;
 }
 
-export async function fetchCandles15mForBase(base, barCount = 48, nowMs = Date.now()) {
-  const startTime = nowMs - (barCount + 4) * 15 * 60 * 1000;
+export async function fetchCandlesForBase(base, interval = '15m', barCount = 56, nowMs = Date.now()) {
+  const intervalMs = interval === '1h' ? 60 * 60 * 1000 : 15 * 60 * 1000;
+  const startTime = nowMs - (barCount + 4) * intervalMs;
   let rows = null;
   let lastError = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -321,15 +323,15 @@ export async function fetchCandles15mForBase(base, barCount = 48, nowMs = Date.n
         method: 'POST',
         body: JSON.stringify({
           type: 'candleSnapshot',
-          req: { coin: base, interval: '15m', startTime, endTime: nowMs },
+          req: { coin: base, interval, startTime, endTime: nowMs },
         }),
       }, 14_000);
-      if (Array.isArray(rows) && rows.length >= 26) break;
+      if (Array.isArray(rows) && rows.length >= Math.min(20, barCount - 8)) break;
     } catch (err) {
       lastError = err;
     }
     if (attempt === 0) {
-      await new Promise((r) => setTimeout(r, 280));
+      await new Promise((r) => setTimeout(r, 250));
     }
   }
   if (!Array.isArray(rows)) {
@@ -350,7 +352,15 @@ export async function fetchCandles15mForBase(base, barCount = 48, nowMs = Date.n
     .slice(-barCount);
 }
 
-export async function collectLiveMarketSnapshot(baseUrl, apiKey, heldSymbols = new Set(), maxTrackedBases = 14) {
+export async function fetchCandles15mForBase(base, barCount = 56, nowMs = Date.now()) {
+  return fetchCandlesForBase(base, '15m', barCount, nowMs);
+}
+
+export async function fetchCandles1hForBase(base, barCount = 36, nowMs = Date.now()) {
+  return fetchCandlesForBase(base, '1h', barCount, nowMs);
+}
+
+export async function collectLiveMarketSnapshot(baseUrl, apiKey, heldSymbols = new Set(), maxTrackedBases = 16) {
   const universe = await discoverCryptoUniverse(baseUrl, apiKey, heldSymbols);
   const allBases = new Set([
     ...universe.spotsByBase.keys(),
@@ -374,19 +384,27 @@ export async function collectLiveMarketSnapshot(baseUrl, apiKey, heldSymbols = n
     if (b) heldBases.add(b);
   }
 
-  const candidateBases = [...allBases].sort((a, b) => {
-    const aHeld = heldBases.has(a) ? 1 : 0;
-    const bHeld = heldBases.has(b) ? 1 : 0;
-    if (aHeld !== bHeld) return bHeld - aHeld;
-    const aMatched = universe.spotsByBase.has(a) && universe.perpsByBase.has(a) ? 1 : 0;
-    const bMatched = universe.spotsByBase.has(b) && universe.perpsByBase.has(b) ? 1 : 0;
-    if (aMatched !== bMatched) return bMatched - aMatched;
-    return (hlMap.get(b)?.dayNtlVlm ?? 0) - (hlMap.get(a)?.dayNtlVlm ?? 0);
-  }).slice(0, Math.max(maxTrackedBases, heldBases.size));
+  const candidateBases = [...allBases]
+    .filter((b) => {
+      if (heldBases.has(b) || universe.spotsByBase.has(b)) return true;
+      const dayVol = hlMap.get(b)?.dayNtlVlm ?? 0;
+      return !hlMap.has(b) || dayVol >= MIN_PERP_DAY_VOLUME_USD;
+    })
+    .sort((a, b) => {
+      const aHeld = heldBases.has(a) ? 1 : 0;
+      const bHeld = heldBases.has(b) ? 1 : 0;
+      if (aHeld !== bHeld) return bHeld - aHeld;
+      const aMatched = universe.spotsByBase.has(a) && universe.perpsByBase.has(a) ? 1 : 0;
+      const bMatched = universe.spotsByBase.has(b) && universe.perpsByBase.has(b) ? 1 : 0;
+      if (aMatched !== bMatched) return bMatched - aMatched;
+      return (hlMap.get(b)?.dayNtlVlm ?? 0) - (hlMap.get(a)?.dayNtlVlm ?? 0);
+    })
+    .slice(0, Math.max(maxTrackedBases, heldBases.size));
 
-  const candleSettled = await Promise.allSettled(
-    candidateBases.map((base) => fetchCandles15mForBase(base, 48)),
-  );
+  const [candle15mSettled, candle1hSettled] = await Promise.all([
+    Promise.allSettled(candidateBases.map((base) => fetchCandles15mForBase(base, 56))),
+    Promise.allSettled(candidateBases.map((base) => fetchCandles1hForBase(base, 36))),
+  ]);
 
   const assets = [];
   for (let idx = 0; idx < candidateBases.length; idx += 1) {
@@ -395,7 +413,8 @@ export async function collectLiveMarketSnapshot(baseUrl, apiKey, heldSymbols = n
     const perpInst = universe.perpsByBase.get(base) ?? null;
     const hlCtx = hlMap.get(base) ?? null;
     const spotQuote = krakenMap.get(base) ?? null;
-    const candleRes = candleSettled[idx];
+    const c15Res = candle15mSettled[idx];
+    const c1hRes = candle1hSettled[idx];
 
     assets.push({
       base,
@@ -403,11 +422,12 @@ export async function collectLiveMarketSnapshot(baseUrl, apiKey, heldSymbols = n
       perpInst,
       spotQuote,
       perpCtx: hlCtx,
-      candles: candleRes.status === 'fulfilled' ? candleRes.value : [],
+      candles: c15Res.status === 'fulfilled' ? c15Res.value : [],
+      candles1h: c1hRes.status === 'fulfilled' ? c1hRes.value : [],
       feedError:
         (perpInst && hlRes.status === 'rejected' ? hlRes.reason?.message : null) ||
         (spotInst && !spotQuote && krakenRes.status === 'rejected' ? krakenRes.reason?.message : null) ||
-        (candleRes.status === 'rejected' ? candleRes.reason?.message : null),
+        (c15Res.status === 'rejected' ? c15Res.reason?.message : null),
     });
   }
 

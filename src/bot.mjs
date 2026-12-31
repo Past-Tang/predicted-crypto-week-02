@@ -12,14 +12,16 @@ import {
   formatOrderQty,
   requestJson,
 } from './instruments.mjs';
-import { buildDualSleeveTargets } from './carry-signals.mjs';
+import { buildDualSleeveTargets, computeAtrPct } from './carry-signals.mjs';
 import {
   CARRY_HEDGE_DEADBAND_USD,
-  MAX_ORDER_SLICE_USD,
+  MAX_PERP_ORDER_SLICE_USD,
+  MAX_SPOT_ORDER_SLICE_USD,
   MIN_RETRY_SLICE_USD,
   REBALANCE_DEADBAND_FRAC,
   detectDirectionalLegStops,
   enforceExposureCaps,
+  extractDomainBuyingPowers,
   isProtectedBindOrder,
   isSymbolFlipLocked,
   isSymbolIn422Backoff,
@@ -167,15 +169,19 @@ export async function submitOrderWithAdaptiveVolumeCap({
   }
 }
 export function capSliceQtyByTouchAndDollarLimit(desiredDollars, item, side) {
-  const cappedDollars = Math.min(MAX_ORDER_SLICE_USD, Math.abs(desiredDollars));
+  const isSpot = item?.instrument?.instrumentType === 'spot';
+  const maxSliceUsd = isSpot ? MAX_SPOT_ORDER_SLICE_USD : MAX_PERP_ORDER_SLICE_USD;
+  const cappedDollars = Math.min(maxSliceUsd, Math.abs(desiredDollars));
   if (!(item?.refPrice > 0) || !(cappedDollars >= MIN_RETRY_SLICE_USD)) return null;
 
   let rawQty = cappedDollars / item.refPrice;
-  const touchSize = side === 'buy' ? Number(item.askSize ?? 0) : Number(item.bidSize ?? 0);
-  if (touchSize > 0) {
-    const touchCapQty = touchSize * 0.85;
-    if (touchCapQty * item.refPrice >= MIN_RETRY_SLICE_USD) {
-      rawQty = Math.min(rawQty, touchCapQty);
+  if (isSpot) {
+    const touchSize = side === 'buy' ? Number(item.askSize ?? 0) : Number(item.bidSize ?? 0);
+    if (touchSize > 0) {
+      const touchCapQty = touchSize * 0.85;
+      if (touchCapQty * item.refPrice >= MIN_RETRY_SLICE_USD) {
+        rawQty = Math.min(rawQty, touchCapQty);
+      }
     }
   }
   return formatOrderQty(rawQty, item.instrument);
@@ -236,10 +242,12 @@ export function planRebalanceOrders({
       continue;
     }
 
-    // Partial reduction: use tight $250 deadband for 1:1 carry hedge sync, and 6% deadband for directional
-    const trimDeadband = isCarryLeg ? CARRY_HEDGE_DEADBAND_USD : directionalDeadbandDollars;
+    // Partial reduction: use tight $250 deadband for 1:1 carry hedge sync, and 7% target deadband for directional
+    const directionalDeadband = Math.max(2_500, Math.abs(targetNotional) * REBALANCE_DEADBAND_FRAC);
+    const trimDeadband = isCarryLeg ? CARRY_HEDGE_DEADBAND_USD : directionalDeadband;
+    const maxReduceUsd = inst.instrumentType === 'spot' ? MAX_SPOT_ORDER_SLICE_USD : MAX_PERP_ORDER_SLICE_USD;
     if (Math.abs(targetNotional) < Math.abs(currentNotional) - trimDeadband) {
-      const reduceDollars = Math.min(MAX_ORDER_SLICE_USD, Math.abs(currentNotional) - Math.abs(targetNotional));
+      const reduceDollars = Math.min(maxReduceUsd, Math.abs(currentNotional) - Math.abs(targetNotional));
       const px = targetItem?.refPrice || pos.markPrice;
       if (!(px > 0)) continue;
       const rawReduceQty = Math.min(Math.abs(pos.qty), reduceDollars / px);
@@ -290,9 +298,10 @@ export function planRebalanceOrders({
     if (addSign === 0) continue;
 
     const deltaDollars = Math.abs(item.targetNotional) - Math.abs(currentNotional);
+    const directionalAddDeadband = Math.max(2_500, Math.abs(item.targetNotional) * REBALANCE_DEADBAND_FRAC);
     const requiredDeadband = isCarryPerp
       ? CARRY_HEDGE_DEADBAND_USD
-      : (isCarrySpot ? MIN_RETRY_SLICE_USD : directionalDeadbandDollars);
+      : (isCarrySpot ? MIN_RETRY_SLICE_USD : directionalAddDeadband);
     if (deltaDollars < requiredDeadband) continue;
 
     const side = addSign > 0 ? 'buy' : 'sell';
@@ -345,6 +354,8 @@ export async function runSingleCycle(ctx) {
 
   const equity = Number(account.equity ?? 0);
   const cash = Number(account.cash ?? 0);
+  const buyingPower = Number(account.buying_power ?? equity * 2);
+  const { spotBuyingPower, perpBuyingPower } = extractDomainBuyingPowers(account, equity, cash);
   if (!(equity > 0)) {
     throw new Error(`Invalid account equity: ${String(account.equity)}`);
   }
@@ -401,10 +412,17 @@ export async function runSingleCycle(ctx) {
     });
   }
 
-  // 3. Update MPPM(gamma=10) UTC split profit-lock ratchet & -0.28% daily stop
+  // 3. Update MPPM(gamma=10) v3.0 high-scale daily trailing profit-lock & -1.15% daily stop
   const ratchet = updateUtcSplitRatchet(state, equity, nowMs);
 
-  let dual = { targets: new Map(), holdExistingSymbols: new Set(), diagnostics: { carryPairs: [], directional: [], paceSliceUsed: false } };
+  const atrPctBySymbol = new Map();
+  for (const a of market.assets) {
+    const atrPct = computeAtrPct(a.candles, 14);
+    if (atrPct && a.spotInst) atrPctBySymbol.set(a.spotInst.symbol, atrPct);
+    if (atrPct && a.perpInst) atrPctBySymbol.set(a.perpInst.symbol, atrPct);
+  }
+
+  let dual = { targets: new Map(), holdExistingSymbols: new Set(), diagnostics: { carryPairs: [], directional: [] } };
   let cappedTargets = new Map();
   if (!ratchet.shouldFlattenAndRest) {
     dual = buildDualSleeveTargets({
@@ -414,7 +432,7 @@ export async function runSingleCycle(ctx) {
       windowFills: state.windowFills,
     });
     const carriedBases = new Set(dual.diagnostics.carryPairs.map((c) => c.base));
-    const stoppedLegs = detectDirectionalLegStops(positionsBySymbol, carriedBases, state, nowMs);
+    const stoppedLegs = detectDirectionalLegStops(positionsBySymbol, carriedBases, state, nowMs, atrPctBySymbol);
     for (const stoppedSym of stoppedLegs) {
       dual.targets.delete(stoppedSym);
       dual.holdExistingSymbols.delete(stoppedSym);
@@ -476,7 +494,7 @@ export async function runSingleCycle(ctx) {
 
   // 3. Execute Spot-First 1:1 Delta-Matched Carry slices: buy Spot slice FIRST, then match Perp short 1:1
   for (const spotOrd of plan.carrySpotOrders) {
-    if (!ctx.dryRun && spotOrd.estDollars > cash * 0.92) continue;
+    if (!ctx.dryRun && spotOrd.estDollars > spotBuyingPower * 0.94) continue;
     const spotRes = await sendOrder(spotOrd);
     if (!spotRes.ok || !(spotRes.acceptedQty > 0)) continue;
 
@@ -493,7 +511,7 @@ export async function runSingleCycle(ctx) {
     const unhedgedDollars = Math.max(0, (prevSpotDollars + addedSpotDollars) - prevPerpShortDollars);
     const perpRefPx = asset.perpCtx.midPx || asset.perpCtx.markPx;
     const perpQty = unhedgedDollars >= MIN_RETRY_SLICE_USD
-      ? formatOrderQty(Math.min(MAX_ORDER_SLICE_USD, unhedgedDollars) / perpRefPx, perpInst)
+      ? formatOrderQty(Math.min(MAX_PERP_ORDER_SLICE_USD, unhedgedDollars) / perpRefPx, perpInst)
       : null;
 
     if (perpQty) {
@@ -515,9 +533,12 @@ export async function runSingleCycle(ctx) {
     }
   }
 
-  // 4. Execute Anti-Whipsaw Directional Sleeve B slices (<= $2,200 each)
+  // 4. Execute High-Conviction Directional Sleeve Slices (checking exact domain buying power)
   for (const ord of plan.openOrders) {
-    if (!ctx.dryRun && ord.instrument.instrumentType === 'spot' && ord.side === 'buy' && ord.estDollars > cash * 0.92) {
+    if (!ctx.dryRun && ord.instrument.instrumentType === 'spot' && ord.side === 'buy' && ord.estDollars > spotBuyingPower * 0.94) {
+      continue;
+    }
+    if (!ctx.dryRun && ord.instrument.instrumentType === 'perp' && ord.estDollars > perpBuyingPower * 0.90) {
       continue;
     }
     await sendOrder(ord);
@@ -532,6 +553,9 @@ export async function runSingleCycle(ctx) {
     dryRun: ctx.dryRun,
     equity,
     cash,
+    buyingPower,
+    spotBuyingPower,
+    perpBuyingPower,
     utcDay: state.utcDay,
     dayReturnPct: Number((ratchet.dayReturn * 100).toFixed(4)),
     ratchetFloorPct: ratchet.ratchetFloorReturn !== null ? Number((ratchet.ratchetFloorReturn * 100).toFixed(4)) : null,

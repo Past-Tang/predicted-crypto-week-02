@@ -1,29 +1,41 @@
-// MPPM(gamma=10) Dynamic High-Water-Mark Trailing Ratchet (Seamless 00:00Z Rollover), -0.24% Hard Daily Stop,
-// Portfolio Gross (<= 55%) & Net Beta (<= 28%) Enforcer, 90s HTTP 422 Cooldown,
-// 30m Anti-Whipsaw Directional Flip-Lock, and Triple-Lock Protection for the mf1: BTC-USD $1 Bind Order.
+// MPPM(gamma=10) v3.0 High-Conviction Scale-Up Risk & Trailing Profit-Lock Engine:
+//   - Conviction Gross Cap <= 1.55x equity (within 2.0x buying power; <= 0.45x in 1x Spot cash_reserved,
+//     initial margin requirement <= 0.78x cash -> zero liquidation risk!).
+//   - High-Scale Daily Trailing Ratchet: arm +0.85% (+$850) ONLY once dayPeakReturn >= +1.45% (+$1,450);
+//     above +2.00%, trail continuously uncapped at dayPeakReturn - 0.55% (+3.0% -> +2.45%, +6.0% -> +5.45%).
+//   - Disciplined -1.15% (-$1,150) hard daily split stop + tight -0.85% / ATR structure per-position stop + 30m flip lock.
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-export const MAX_PORTFOLIO_GROSS_FRAC = 0.55; // >= 45% free USD margin/cash buffer -> zero liquidation risk
-export const MAX_NET_BETA_FRAC = 0.28; // |long - short| <= 28% equity
-export const MAX_ORDER_SLICE_USD = 2_200; // <= $2,200 cap per order slice to clear Spot 1m volume_cap
+export const MAX_PORTFOLIO_GROSS_FRAC = 1.55; // 1.10x-1.55x target gross utilization of 2.0x buying power
+export const MAX_NET_BETA_FRAC = 1.45; // allows 3-4 aligned 0.35x-0.45x breakout leaders simultaneously
+export const MAX_SPOT_CASH_FRAC = 0.45; // <= 0.45x in 1x cash-reserved Spot so >= 0.55x cash backs Perp margin
+export const MAX_INITIAL_MARGIN_FRAC = 0.78; // Spot*1.0 + Perp*0.20 <= 0.78x equity (>= 22% free cash buffer)
+export const PERP_INITIAL_MARGIN_RATE = 0.20; // predicted.gg 5x Perp domain initial margin rate
+
+export const MAX_PERP_ORDER_SLICE_USD = 14_000; // swift 3-slice entry on deep Hyperliquid Perp books (< 25% venue cap)
+export const MAX_SPOT_ORDER_SLICE_USD = 6_500; // Spot slice cap paired with touchSize*0.85 & max_qty*0.88 retry
+export const MAX_ORDER_SLICE_USD = MAX_SPOT_ORDER_SLICE_USD;
 export const MIN_RETRY_SLICE_USD = 250; // minimum notional ($250) for volume_cap max_qty * 0.88 retry
-export const REBALANCE_DEADBAND_FRAC = 0.06; // 6% anti-whipsaw rebalance deadband
+export const REBALANCE_DEADBAND_FRAC = 0.07; // 7% anti-whipsaw rebalance deadband
 export const CARRY_HEDGE_DEADBAND_USD = 250; // $250 tight 1:1 delta-matching threshold for Perp carry hedge
-export const HARD_DAILY_STOP_RETURN = -0.0024; // -0.24% hard daily split stop
-export const PER_LEG_DIRECTIONAL_STOP_PCT = -0.0135; // -1.35% single directional leg adverse stop
+
+export const HARD_DAILY_STOP_RETURN = -0.0115; // -1.15% (-$1,150) hard daily split stop
+export const PER_LEG_DIRECTIONAL_STOP_PCT = -0.0085; // -0.85% tight per-position price stop
+export const RUNNER_TRAIL_ARM_PCT = 0.0160; // +1.60% unrealized position gain arms runner profit trail
+export const RUNNER_TRAIL_OFFSET_PCT = 0.0070; // trail winning runners at peakMove - 0.70%
 export const HTTP_422_BACKOFF_MS = 90 * 1000; // 90-second per-symbol cooldown (never 10m!)
 export const FLIP_LOCK_COOLDOWN_MS = 30 * 60 * 1000; // 30-minute anti-whipsaw cooldown after closing directional leg
 
-// Dynamic High-Water-Mark Asymmetric Trailing Ratchet (v2.1):
-//   1. Once dayPeakReturn >= +0.18%, arm initial floor +0.08% (only flatten if dayReturn pulls back <= +0.08%).
-//   2. Once dayPeakReturn >= +0.35%, trail dynamic lock floor continuously at dayPeakReturn - 0.14%
-//      (e.g. +0.50% -> +0.36%, +1.00% -> +0.86%, +1.80% -> +1.66% — uncapped breakout upside!).
-export const RATCHET_TIER1_ARM_PEAK = 0.0018; // +0.18%
-export const RATCHET_TIER1_LOCK_FLOOR = 0.0008; // +0.08%
-export const DYNAMIC_TRAIL_START_PEAK = 0.0035; // +0.35%
-export const DYNAMIC_TRAIL_OFFSET = 0.0014; // 0.14% trailing distance below high-water mark
+// High-Scale Daily Asymmetric Trailing Profit-Lock (v3.0 — NO +0.08% premature micro-halt!):
+//   1. Once dayPeakReturn >= +1.45% (+$1,450), arm initial daily floor +0.85% (+$850).
+//   2. Once dayPeakReturn >= +2.00%, trail continuously uncapped at dayPeakReturn - 0.55%
+//      (e.g. +3.00% -> +2.45%, +6.00% -> +5.45% so strong crypto trend days compound +$2,500..+$8,000+!).
+export const RATCHET_TIER1_ARM_PEAK = 0.0145; // +1.45%
+export const RATCHET_TIER1_LOCK_FLOOR = 0.0085; // +0.85%
+export const DYNAMIC_TRAIL_START_PEAK = 0.0200; // +2.00%
+export const DYNAMIC_TRAIL_OFFSET = 0.0055; // 0.55% trailing distance below daily high-water mark
 
 export function getUtcSplitClock(nowMs = Date.now()) {
   const d = new Date(nowMs);
@@ -44,6 +56,7 @@ export function createInitialBotState(equity, nowMs = Date.now()) {
     orderSeq: Math.floor(nowMs / 1000),
     symbolBackoffUntil: {},
     symbolFlipLockUntil: {},
+    positionPeakMovePct: {},
     windowFills: 0,
   };
 }
@@ -62,6 +75,9 @@ export function loadPersistentState(filePath, currentEquity, nowMs = Date.now())
           symbolFlipLockUntil: raw.symbolFlipLockUntil && typeof raw.symbolFlipLockUntil === 'object'
             ? raw.symbolFlipLockUntil
             : {},
+          positionPeakMovePct: raw.positionPeakMovePct && typeof raw.positionPeakMovePct === 'object'
+            ? raw.positionPeakMovePct
+            : {},
         };
       }
     } catch {
@@ -77,6 +93,18 @@ export function savePersistentState(filePath, state) {
   const tmpPath = `${filePath}.tmp`;
   writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
   renameSync(tmpPath, filePath);
+}
+
+export function extractDomainBuyingPowers(account, equity, cash) {
+  const domains = Array.isArray(account?.domains) ? account.domains : [];
+  const spotDomain = domains.find((d) => d?.domain === 'cash_reserved');
+  const perpDomain = domains.find((d) => d?.domain === 'crypto_perp');
+  const spotBuyingPower = Number(spotDomain?.buying_power ?? cash);
+  const perpBuyingPower = Number(perpDomain?.buying_power ?? account?.buying_power ?? equity * 2);
+  return {
+    spotBuyingPower: Number.isFinite(spotBuyingPower) && spotBuyingPower >= 0 ? spotBuyingPower : cash,
+    perpBuyingPower: Number.isFinite(perpBuyingPower) && perpBuyingPower >= 0 ? perpBuyingPower : equity * 2,
+  };
 }
 
 export function computeRatchetFloor(peakReturn) {
@@ -117,9 +145,19 @@ export function updateUtcSplitRatchet(state, equity, nowMs = Date.now()) {
 
   const dayReturn = (equity - state.dayOpenEquity) / state.dayOpenEquity;
   const peakReturn = (state.dayPeakEquity - state.dayOpenEquity) / state.dayOpenEquity;
+  // Recompute directly from monotonic dayPeakEquity so upgrading from v2.1 auto-clears any legacy +0.08% micro-floor
   const candidateFloor = computeRatchetFloor(peakReturn);
-  if (candidateFloor !== null && (state.ratchetFloorReturn === null || candidateFloor > state.ratchetFloorReturn)) {
-    state.ratchetFloorReturn = candidateFloor;
+  state.ratchetFloorReturn = candidateFloor;
+
+  if (
+    state.dailyLocked &&
+    typeof state.dailyLockReason === 'string' &&
+    state.dailyLockReason.startsWith('profit_ratchet_lock_') &&
+    candidateFloor === null &&
+    dayReturn > HARD_DAILY_STOP_RETURN + 1e-12
+  ) {
+    state.dailyLocked = false;
+    state.dailyLockReason = null;
   }
 
   if (!state.dailyLocked) {
@@ -180,19 +218,42 @@ export function isSymbolFlipLocked(state, symbol, nowMs = Date.now()) {
 }
 
 /**
- * Evaluates unhedged directional positions against a -1.35% adverse mark stop so no single
- * Sleeve B trade can erode the -0.25% UTC daily split budget. Delta-neutral carry pairs are exempt.
+ * Evaluates unhedged directional positions against a tight -0.85% (or 1.6x 15m ATR, tighter) structure stop
+ * AND a high-water-mark runner trailing stop (+1.60% arms peakMove - 0.70% trail), with 30m flip-lock cooldown.
  */
-export function detectDirectionalLegStops(positionsBySymbol, carriedBases, state, nowMs = Date.now()) {
+export function detectDirectionalLegStops(positionsBySymbol, carriedBases, state, nowMs = Date.now(), atrPctBySymbol = null) {
+  if (!state.positionPeakMovePct) state.positionPeakMovePct = {};
   const stoppedSymbols = new Set();
+
+  // Prune closed symbols from peak tracker
+  for (const trackedSym of Object.keys(state.positionPeakMovePct)) {
+    if (!positionsBySymbol.has(trackedSym)) {
+      delete state.positionPeakMovePct[trackedSym];
+    }
+  }
+
   for (const [symbol, pos] of positionsBySymbol.entries()) {
     const base = symbol.split('-')[0];
     if (carriedBases.has(base)) continue;
     if (!(pos.avgCost > 0) || !(pos.markPrice > 0) || pos.qty === 0) continue;
+
     const rawMove = (pos.markPrice - pos.avgCost) / pos.avgCost;
     const signedPnlPct = pos.qty > 0 ? rawMove : -rawMove;
-    if (signedPnlPct <= PER_LEG_DIRECTIONAL_STOP_PCT) {
+    const prevPeak = Number(state.positionPeakMovePct[symbol] ?? signedPnlPct);
+    const peakMove = Math.max(prevPeak, signedPnlPct);
+    state.positionPeakMovePct[symbol] = peakMove;
+
+    const atrPct = Number(atrPctBySymbol?.get?.(symbol) ?? NaN);
+    const structureStop = Number.isFinite(atrPct) && atrPct > 0
+      ? Math.max(PER_LEG_DIRECTIONAL_STOP_PCT, Math.min(-0.0055, -1.6 * atrPct))
+      : PER_LEG_DIRECTIONAL_STOP_PCT;
+
+    const hitHardStructureStop = signedPnlPct <= structureStop + 1e-12;
+    const hitRunnerTrail = peakMove >= RUNNER_TRAIL_ARM_PCT && signedPnlPct <= (peakMove - RUNNER_TRAIL_OFFSET_PCT) + 1e-12;
+
+    if (hitHardStructureStop || hitRunnerTrail) {
       stoppedSymbols.add(symbol);
+      delete state.positionPeakMovePct[symbol];
       recordSymbolFlipLock(state, symbol, nowMs, FLIP_LOCK_COOLDOWN_MS);
     }
   }
@@ -200,26 +261,63 @@ export function detectDirectionalLegStops(positionsBySymbol, carriedBases, state
 }
 
 /**
- * Enforces portfolio-wide net beta (<= 0.22x) and total gross exposure (<= 0.65x),
- * scaling paired carry legs symmetrically so net delta stays ~0.
+ * Enforces v3.0 high-conviction portfolio limits:
+ *   1. Spot 1x cash_reserved cap <= 0.45x equity
+ *   2. Net directional beta <= 1.45x equity
+ *   3. Total portfolio gross <= 1.55x equity
+ *   4. Initial margin requirement (Spot*1.0 + Perp*0.20) <= 0.78x equity (>= 22% free cash buffer -> 0 liquidations)
  */
 export function enforceExposureCaps(targetsMap, holdExistingSymbols, positionsBySymbol, equity) {
   const capped = new Map();
   for (const [sym, item] of targetsMap.entries()) {
-    // Spot coins cannot be shorted
     if (item.instrument.instrumentType === 'spot' && item.targetNotional < 0) continue;
     capped.set(sym, { ...item });
   }
 
   let heldGross = 0;
   let heldNet = 0;
+  let heldSpotCash = 0;
+  let heldInitialMargin = 0;
   for (const sym of holdExistingSymbols) {
-    const n = positionsBySymbol.get(sym)?.notional ?? 0;
+    const pos = positionsBySymbol.get(sym);
+    const n = pos?.notional ?? 0;
+    const isSpot = sym.endsWith('-USD');
     heldGross += Math.abs(n);
     heldNet += n;
+    if (isSpot) {
+      heldSpotCash += Math.max(0, n);
+      heldInitialMargin += Math.abs(n);
+    } else {
+      heldInitialMargin += Math.abs(n) * PERP_INITIAL_MARGIN_RATE;
+    }
   }
 
-  // 1. Enforce Net Directional Beta <= 0.22x on directional (non-paired) targets first
+  // 1. Enforce Spot 1x Cash Cap <= 0.45x equity (scaling matched carry Perp short symmetrically if Spot carry scales)
+  const maxSpotDollars = Math.max(0, equity * MAX_SPOT_CASH_FRAC - heldSpotCash);
+  let targetSpotDollars = 0;
+  for (const item of capped.values()) {
+    if (item.instrument.instrumentType === 'spot') {
+      targetSpotDollars += Math.max(0, item.targetNotional);
+    }
+  }
+  if (targetSpotDollars > maxSpotDollars && targetSpotDollars > 0) {
+    const spotScale = maxSpotDollars / targetSpotDollars;
+    const scaledCarryBases = new Set();
+    for (const item of capped.values()) {
+      if (item.instrument.instrumentType === 'spot') {
+        item.targetNotional *= spotScale;
+        if (item.pairBase) scaledCarryBases.add(item.pairBase);
+      }
+    }
+    for (const item of capped.values()) {
+      if (item.instrument.instrumentType === 'perp' && item.pairBase && scaledCarryBases.has(item.pairBase)) {
+        item.targetNotional *= spotScale;
+        if (item.desiredFullCarryShort !== undefined) item.desiredFullCarryShort *= spotScale;
+      }
+    }
+  }
+
+  // 2. Enforce Net Directional Beta <= 1.45x on directional (non-paired) targets
   const directionalKeys = [...capped.values()].filter((t) => !t.pairBase).map((t) => t.symbol);
   let dirNet = heldNet;
   for (const sym of directionalKeys) {
@@ -236,8 +334,7 @@ export function enforceExposureCaps(targetsMap, holdExistingSymbols, positionsBy
     }
   }
 
-  // 2. Enforce Total Gross Exposure <= 0.55x across all targets + held positions
-  // Reserve full paired carry gross (desiredFullCarryShort) from slice 1 so multi-slice carry never overshoots 55%.
+  // 3. Enforce Total Gross Exposure <= 1.55x across all targets + held positions
   const maxGrossDollars = equity * MAX_PORTFOLIO_GROSS_FRAC;
   let targetGross = 0;
   for (const item of capped.values()) {
@@ -254,6 +351,28 @@ export function enforceExposureCaps(targetsMap, holdExistingSymbols, positionsBy
       item.targetNotional *= grossScale;
       if (item.desiredFullCarryShort !== undefined) {
         item.desiredFullCarryShort *= grossScale;
+      }
+    }
+  }
+
+  // 4. Enforce Initial Margin Requirement (Spot*1.0 + Perp*0.20) <= 0.78x equity (>= 22% free cash buffer)
+  const maxInitialMarginDollars = Math.max(0, equity * MAX_INITIAL_MARGIN_FRAC - heldInitialMargin);
+  let targetInitialMargin = 0;
+  for (const item of capped.values()) {
+    const plannedAbs = Math.max(
+      Math.abs(item.targetNotional),
+      Math.abs(Number(item.desiredFullCarryShort ?? 0)),
+    );
+    targetInitialMargin += item.instrument.instrumentType === 'spot'
+      ? plannedAbs
+      : plannedAbs * PERP_INITIAL_MARGIN_RATE;
+  }
+  if (targetInitialMargin > maxInitialMarginDollars && targetInitialMargin > 0) {
+    const marginScale = Math.min(1, maxInitialMarginDollars / targetInitialMargin);
+    for (const item of capped.values()) {
+      item.targetNotional *= marginScale;
+      if (item.desiredFullCarryShort !== undefined) {
+        item.desiredFullCarryShort *= marginScale;
       }
     }
   }

@@ -7,11 +7,12 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const MAX_PREDICTED_BYTES = 16_384;
+export const PREDICTED_MAX_BYTES = MAX_PREDICTED_BYTES;
 const BIND_NONCE_RE = /^mf1:[a-z2-7]{40}$/;
 const HANDLE_RE = /^[a-z0-9][a-z0-9-]{1,62}$/;
 const AGENT_ID_RE = /^agt_[a-z0-9]{16,40}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
-export const ENGINE_BUILD_TAG = 'helios-spot-perp-quant/v2';
+export const ENGINE_BUILD_TAG = 'helios-spot-perp-quant/v3.0';
 
 interface BindOrder {
   id: string;
@@ -20,6 +21,7 @@ interface BindOrder {
   symbol: string;
   asset_class: string;
   side: string;
+  status?: string;
   type: string;
   qty: string;
   filled_qty?: string;
@@ -81,6 +83,9 @@ export function validatePredictedPayload(rawBytes: Buffer): PredictedBindFile {
   }
   if (order.filled_qty !== undefined && Number(order.filled_qty) !== 0) {
     throw new Error('Resting BTC-USD bind order must have filled_qty == 0');
+  }
+  if (order.status === 'cancelled' || order.status === 'rejected') {
+    throw new Error(`Resting BTC-USD bind order has invalid terminal status: ${order.status}`);
   }
   if (!AGENT_ID_RE.test(order.agent_id) || receipt.agent_id !== order.agent_id) {
     throw new Error('Receipt agent_id mismatch or malformed agt_ identifier');
